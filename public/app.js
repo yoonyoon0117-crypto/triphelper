@@ -563,6 +563,8 @@
   function renderSettle() {
     const t = state.trip;
     const s = t.settlement;
+    const settlements = s.settlements || [];
+    const settledAll = !s.transfers.length && settlements.length > 0 && s.totalKrw > 0;
 
     const transferSum = s.transfers.reduce((a, x) => a + x.amount, 0);
     const perHead = totalHeads() > 0 ? s.totalKrw / totalHeads() : 0;
@@ -578,19 +580,31 @@
         <div class="people-strip" id="peopleStrip">${stripHtml()}</div>
       </section>`;
 
+    // 송금 한 줄: 이름(길면 2줄) · 금액 · iOS 스위치
+    const flowHtml = (from, to, meta) => `
+      <div class="flow">
+        <span class="who">${avatar(from.name, from.id, 20)}<span class="name">${esc(from.name)}</span></span>
+        <span class="arrow">→</span>
+        <span class="who to"><span class="name">${esc(to.name)}</span>${avatar(to.name, to.id, 20)}</span>
+        ${meta ? `<span class="flow-meta">${meta}</span>` : ''}
+      </div>`;
+
     const heroRows = s.transfers.map((x) => `
       <div class="transfer">
-        <span class="who">${avatar(x.from.name, x.from.id, 20)}<span class="name">${esc(x.from.name)}</span></span>
-        <span class="arrow">→</span>
-        <span class="who to"><span class="name">${esc(x.to.name)}</span>${avatar(x.to.name, x.to.id, 20)}</span>
-        <span class="amount krw">${won(x.amount)}</span>
+        ${flowHtml(x.from, x.to)}
+        <div class="side">
+          <span class="amount krw">${won(x.amount)}</span>
+          <button class="settle-toggle" data-act="settle-transfer" data-from="${x.from.id}" data-to="${x.to.id}" data-amount="${x.amount}" role="switch" aria-checked="false" aria-label="${esc(x.from.name)} → ${esc(x.to.name)} ${won(x.amount)} 송금을 정산 완료로 기록">
+            <span class="st-label">정산</span><span class="switch-ios" aria-hidden="true"></span>
+          </button>
+        </div>
       </div>`).join('');
 
     const boxes = `
       <div class="stat-boxes">
         <div class="stat-box"><span class="k">총 지출</span><span class="v krw">${won(s.totalKrw)}</span><span class="s">${t.expenses.length}건${fxSub ? ` · ${fxSub}` : ''}</span></div>
         <div class="stat-box"><span class="k">1인당 평균</span><span class="v krw">${won(perHead)}</span><span class="s">${totalHeads()}명 기준</span></div>
-        <div class="stat-box"><span class="k">송금 안내</span><span class="v">${s.transfers.length ? `${s.transfers.length}건` : '없음'}</span><span class="s">${s.transfers.length ? '최소 송금' : '정산 끝'}</span></div>
+        <div class="stat-box"><span class="k">송금 안내</span><span class="v">${s.transfers.length ? `${s.transfers.length}건` : '없음'}</span><span class="s">${s.transfers.length ? '최소 송금' : (settlements.length ? `완료 ${settlements.length}건` : '정산 끝')}</span></div>
       </div>`;
 
     const hero = `
@@ -599,24 +613,56 @@
         <div class="hero-amount krw">${s.transfers.length ? won(transferSum) : '딱 맞아요😆'}</div>
         <div class="hero-sub">${s.transfers.length
           ? (s.transfers.length === 1 ? '한 번만 보내면 정산 끝!' : `${s.transfers.length}번 송금하면 딱 맞아요`)
-          : (s.totalKrw ? '서로 보낼 돈이 없어요 🎉' : '첫 지출을 기록해 보세요')}</div>
+          : (settledAll ? '송금까지 모두 정산 완료됐어요 🎉' : (s.totalKrw ? '서로 보낼 돈이 없어요 🎉' : '첫 지출을 기록해 보세요'))}</div>
         ${boxes}
-        ${s.transfers.length ? `<div class="hero-list">${heroRows}</div>` : `<div class="hero-empty">${s.totalKrw ? '모두 제 몫만큼 냈어요. 계산할 게 없습니다.' : '지출을 추가하면 누가 누구에게 얼마 보내면 되는지 바로 알려드려요.'}</div>`}
+        ${s.transfers.length
+          ? `<div class="hero-list">${heroRows}</div>`
+          : `<div class="hero-empty">${settledAll ? '남은 송금이 없어요. 아래 송금 완료 내역에서 기록을 확인할 수 있어요.' : (s.totalKrw ? '모두 제 몫만큼 냈어요. 계산할 게 없습니다.' : '지출을 추가하면 누가 누구에게 얼마 보내면 되는지 바로 알려드려요.')}</div>`}
       </section>`;
+
+    // 송금 완료 내역 — 스위치를 다시 누르면(끄면) 확인창을 거쳐 위의 송금 안내로 돌아간다
+    const settledWhen = (iso) => {
+      const d = new Date(iso || '');
+      if (!iso || Number.isNaN(d.getTime())) return '';
+      return `${d.getMonth() + 1}. ${d.getDate()}. 기록`;
+    };
+    const doneCard = settlements.length ? `
+      <section class="card done-card fade-in">
+        <div class="section-title" style="padding:13px 14px 9px">
+          <h3>송금 완료 내역</h3>
+          <span class="hint">${settlements.length}건 · 다시 누르면 취소</span>
+        </div>
+        <div class="done-list">
+          ${settlements.map((x) => `
+          <div class="done-item">
+            ${flowHtml(x.from, x.to, settledWhen(x.createdAt))}
+            <div class="side">
+              <span class="amount krw">${won(x.amount)}</span>
+              <button class="settle-toggle is-on" data-act="undo-settlement" data-id="${x.id}" role="switch" aria-checked="true" aria-label="${esc(x.from.name)} → ${esc(x.to.name)} ${won(x.amount)} 정산 완료 취소">
+                <span class="st-label">✓ 정산 완료</span><span class="switch-ios" aria-hidden="true"></span>
+              </button>
+            </div>
+          </div>`).join('')}
+        </div>
+      </section>` : '';
 
     const addBtn = `<button class="btn-cta" id="btnAdd" data-act="add-expense">＋ 지출 추가하기</button>`;
 
     const peopleRows = s.participants.map((p) => {
       const net = Math.round(p.net);
+      const settledOut = Math.round(p.settledOut || 0);
+      const settledIn = Math.round(p.settledIn || 0);
       const cls = net > 0 ? 'plus' : net < 0 ? 'minus' : 'zero';
-      const label = net > 0 ? `받을 ${won(net)}` : net < 0 ? `보낼 ${won(-net)}` : '딱 맞음';
+      const label = net > 0 ? `받을 ${won(net)}` : net < 0 ? `보낼 ${won(-net)}` : ((settledOut || settledIn) ? '정산 완료' : '딱 맞음');
       const detail = (p.paid || p.burden) ? `냈어요 ${won(p.paid)} · 부담 ${won(p.burden)}` : '아직 지출 없음';
+      const settledNote = [settledOut ? `보냄 ${won(settledOut)}` : '', settledIn ? `받음 ${won(settledIn)}` : ''].filter(Boolean).join(' · ');
       return `
         <div class="prow">
           ${avatar(p.name, p.id)}
           <div class="who">
             <div class="name">${esc(p.name)}<span class="tag">${p.type === 'person' ? '개인' : `어른${p.adults}·아이${p.kids}`}</span></div>
             <div class="detail">${detail}</div>
+            ${settledNote ? `<div class="settled">${settledNote}</div>` : ''}
           </div>
           <div class="net ${cls}">${label}</div>
         </div>`;
@@ -677,8 +723,8 @@
       expenseSection = expenseTitle + blocks;
     }
 
-    // 순서: 정산할 금액 → ＋ 지출 추가하기 → 지출 내역 → 참여자별 정산(맨 아래)
-    return summary + hero + addBtn + expenseSection + peopleCard;
+    // 순서: 정산할 금액 → 송금 완료 내역 → ＋ 지출 추가하기 → 지출 내역 → 참여자별 정산(맨 아래)
+    return summary + hero + doneCard + addBtn + expenseSection + peopleCard;
   }
 
   function modeLabel(split) {
@@ -2036,16 +2082,56 @@
   }
 
   // ── 시트: 확인 ───────────────────────────────────────────
-  function openConfirm({ title, message, confirmLabel = '확인', onConfirm }) {
+  function openConfirm({ title, message, confirmLabel = '확인', tone = 'danger', onConfirm }) {
     openSheet(title, `
       <div class="note warn">${message}</div>
       <div class="actions">
         <button class="btn" data-act="close-sheet">취소</button>
-        <button class="btn danger" data-act="confirm-yes">${esc(confirmLabel)}</button>
+        <button class="btn ${tone}" data-act="confirm-yes">${esc(confirmLabel)}</button>
       </div>
     `);
     $('#sheetBody [data-act="confirm-yes"]').addEventListener('click', async () => {
       try { await onConfirm(); } catch (err) { toast(err.message, true); }
+    });
+  }
+
+  // ── 정산 완료(송금 기록) ─────────────────────────────────
+  // 송금 안내 줄의 '정산' 스위치를 켜면 그 송금을 서버에 기록한다.
+  async function settleTransfer(btn) {
+    if (!state.trip || btn.disabled) return;
+    const { from, to, amount } = btn.dataset;
+    btn.disabled = true;
+    btn.classList.add('is-busy');
+    try {
+      const trip = await api(`/trips/${state.trip.id}/settlements`, {
+        method: 'POST',
+        body: { fromId: from, toId: to, amount: Number(amount) },
+      });
+      applyTrip(trip);
+      toast(`${won(Number(amount))} 송금을 정산 완료로 기록했어요`);
+    } catch (err) {
+      btn.disabled = false;
+      btn.classList.remove('is-busy');
+      toast(err.message, true);
+    }
+  }
+
+  // 완료 내역의 스위치를 끄려 하면 한 번 더 확인하고, 확인하면 기록을 지워 위로 돌린다.
+  function confirmUndoSettlement(id) {
+    const list = (state.trip && state.trip.settlement && state.trip.settlement.settlements) || [];
+    const item = list.find((x) => x.id === id);
+    if (!item) return;
+    openConfirm({
+      title: '정산 완료 취소',
+      message: `정산 완료를 취소할까요?<br><b>${esc(item.from.name)} → ${esc(item.to.name)}</b> ${won(item.amount)} 송금 기록이 지워지고, 위의 송금 안내로 다시 돌아가요.`,
+      confirmLabel: '확인',
+      tone: 'primary',
+      onConfirm: async () => {
+        const trip = await api(`/trips/${state.trip.id}/settlements/${id}`, { method: 'DELETE' });
+        closeSheet();
+        applyTrip(trip);
+        toast('정산 완료를 취소했어요 · 송금 안내로 돌아왔어요');
+      },
     });
   }
 
@@ -2228,6 +2314,8 @@
         case 'bulk-mode': setBulkMode(act.dataset.mode); break;
         case 'bulk-apply': applyBulk(); break;
         case 'new-participant': openParticipantSheet(null); break;
+        case 'settle-transfer': settleTransfer(act); break;
+        case 'undo-settlement': confirmUndoSettlement(id); break;
         case 'new-trip': openNewTripSheet(); break;
         case 'toggle-data-saver': setDataSaver(!state.dataSaver); break;
         case 'switch-trip': {

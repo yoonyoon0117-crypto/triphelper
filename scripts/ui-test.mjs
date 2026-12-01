@@ -255,6 +255,76 @@ async function run() {
   assert.match(viewText, /180,000/, '원화 환산이 목록에 보인다');
   await shot(page, '03-settle-after-expense.png');
 
+  // ── 2-1. 정산 완료 스위치(iOS 토글) ──
+  step('2-1. 송금 정산 스위치 — iOS 토글로 정산 완료 → 확인창으로 되돌리기');
+  await page.waitForSelector('.transfer .settle-toggle');
+  const settleSwitch = page.locator('.transfer .settle-toggle').first();
+  assert.equal(await settleSwitch.getAttribute('aria-checked'), 'false', '미정산 스위치는 OFF');
+  assert.match(await settleSwitch.textContent(), /정산/);
+  const switchLook = await settleSwitch.locator('.switch-ios').evaluate((el) => {
+    const c = getComputedStyle(el);
+    return { radius: c.borderRadius, w: el.offsetWidth, h: el.offsetHeight, knob: getComputedStyle(el, '::after').transform };
+  });
+  assert.match(switchLook.radius, /999/, `매끈한 알약 트랙: ${switchLook.radius}`);
+  assert.ok(switchLook.w >= 40 && switchLook.h >= 24, `iOS 스위치 크기 ${switchLook.w}×${switchLook.h}`);
+  assert.equal(switchLook.knob, 'none', 'OFF는 노브가 왼쪽');
+  // 이름이 잘리지 않고, 토글 때문에 카드가 넘치지 않는다
+  const rowFit = await page.locator('.transfer').first().evaluate((el) => {
+    const name = el.querySelector('.who .name');
+    return { overflow: el.scrollWidth - el.clientWidth, wrap: getComputedStyle(name).whiteSpace };
+  });
+  assert.ok(rowFit.overflow <= 0, `송금 줄이 카드 밖으로 넘치지 않음 (${rowFit.overflow}px)`);
+  assert.notEqual(rowFit.wrap, 'nowrap', '긴 이름은 잘리지 않고 두 줄로 흐른다');
+  await shot(page, '03-1-settle-toggle-off.png');
+
+  const pendingAmount = (await api(`/api/trips/${tripBefore.id}`)).data.settlement.transfers[0].amount;
+  await settleSwitch.click();
+  await page.waitForTimeout(900);
+  const settledTrip = (await api(`/api/trips/${tripBefore.id}`)).data;
+  assert.equal(settledTrip.settlement.settlements.length, 1, '송금 기록이 서버에 남었다');
+  assert.equal(settledTrip.settlement.settlements[0].amount, pendingAmount);
+  assert.equal(settledTrip.settlement.transfers.length, 0, '남은 송금 0건');
+  assert.equal(await page.locator('.transfer').count(), 0, '송금 안내에서 빠졌다');
+  assert.match(await page.textContent('.hero'), /딱 맞아요😆/);
+  assert.match(await page.textContent('.hero'), /송금까지 모두 정산 완료됐어요/, '다 정산하면 hero 안내 문구');
+  assert.match(await page.textContent('#view'), /송금 완료 내역/, '아래에 송금 완료 내역 섹션');
+  const doneSwitch = page.locator('.done-item .settle-toggle').first();
+  assert.equal(await doneSwitch.getAttribute('aria-checked'), 'true', '완료 항목 스위치는 ON');
+  assert.match((await doneSwitch.textContent()).replace(/\s+/g, ' '), /정산 완료/);
+  const onLook = await doneSwitch.locator('.switch-ios').evaluate((el) => ({
+    bg: getComputedStyle(el).backgroundImage,
+    knob: getComputedStyle(el, '::after').transform,
+  }));
+  assert.match(onLook.bg, /linear-gradient/, 'ON 트랙은 글로시한 하늘색/파란색');
+  assert.notEqual(onLook.knob, 'none', '노브가 오른쪽으로 이동');
+  await shot(page, '03-2-settle-done-toggle-on.png');
+
+  // 완료 스위치를 끄려 하면 확인창 — 취소하면 그대로, 확인하면 위로 복원
+  await doneSwitch.click();
+  await page.waitForSelector('#sheetLayer.is-open');
+  const confirmText = await page.textContent('#sheetBody');
+  assert.match(confirmText, /정산 완료를 취소할까요/);
+  assert.match(confirmText, /취소/);
+  assert.match(confirmText, /확인/);
+  await shot(page, '03-3-settle-undo-confirm.png');
+  await page.click('#sheetBody [data-act="close-sheet"]');
+  await page.waitForTimeout(600);
+  assert.equal((await api(`/api/trips/${tripBefore.id}`)).data.settlement.settlements.length, 1, '취소를 누르면 기록이 그대로');
+  assert.equal(await page.locator('.done-item .settle-toggle').getAttribute('aria-checked'), 'true');
+
+  await page.locator('.done-item .settle-toggle').click();
+  await page.waitForSelector('#sheetLayer.is-open');
+  await page.click('#sheetBody [data-act="confirm-yes"]');
+  await page.waitForTimeout(900);
+  const restored = (await api(`/api/trips/${tripBefore.id}`)).data;
+  assert.equal(restored.settlement.settlements.length, 0, '확인하면 기록이 지워진다');
+  assert.equal(restored.settlement.transfers.length, 1, '송금 안내로 다시 돌아온다');
+  assert.equal(restored.settlement.transfers[0].amount, pendingAmount);
+  assert.equal(await page.locator('.done-item').count(), 0, '완료 내역 섹션도 사라진다');
+  assert.match(await page.textContent('.hero'), /한 번만 보내면 정산 끝|번 송금하면 딱 맞아요/);
+  assert.equal(await page.locator('.transfer .settle-toggle').first().getAttribute('aria-checked'), 'false', '돌아온 스위치는 OFF');
+  await shot(page, '03-4-settle-restored.png');
+
   // ── 3. 인원 변경 재계산 ───────────────────────
   step('3. 인원 변경 → 인원 비례 부담 재계산');
   const beforeA = afterExpense.settlement.participants[0].burden;
@@ -798,7 +868,7 @@ async function run() {
     return null;
   });
   assert.ok(precachedFonts, '폰트 프리캐시 없음 (오프라인 로드 불가)');
-  assert.equal(precachedFonts.cache, 'trip-helper-v15', `캐시 버전: ${precachedFonts.cache}`);
+  assert.equal(precachedFonts.cache, 'trip-helper-v16', `캐시 버전: ${precachedFonts.cache}`);
   console.log(`   프리캐시: ${precachedFonts.cache} → ${precachedFonts.paths.join(', ')}`);
   const viewport = await page.getAttribute('meta[name="viewport"]', 'content');
   assert.match(viewport, /viewport-fit=cover/);

@@ -11,7 +11,7 @@ const path = require('node:path');
 
 const { JsonStore } = require('../lib/store');
 const { createApp } = require('../server');
-const { seedTrip } = require('../lib/trips');
+const { seedTrip, toClient } = require('../lib/trips');
 const { RateLookupError } = require('../lib/rates');
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'trip-helper-test-'));
@@ -477,4 +477,90 @@ test('없는 여행/지출은 404, 잘못된 JSON 은 400', async () => {
   assert.equal((await call(`/api/trips/${trip.id}/expenses/exp_none`, { method: 'PATCH', body: {} })).status, 404);
   const bad = await fetch(`${base}/api/trips`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{oops' });
   assert.equal(bad.status, 400);
+});
+
+test('송금 기록(정산 완료) API — 추가·삭제 · 남은 송금 · 저장', async () => {
+  const trip = await newTrip({
+    name: '송금 기록 테스트', startDate: '2028-03-01', endDate: '2028-03-03', localCurrency: 'EUR', exchangeRate: 1500, template: 'twoFamilies',
+  });
+  const [a, b] = trip.participants;
+  assert.deepEqual(trip.settlements, [], '새 여행은 송금 기록 0건');
+  const added = await call(`/api/trips/${trip.id}/expenses`, {
+    method: 'POST',
+    body: { title: '숙소', amount: 180, currency: 'local', payerId: a.id, date: '2028-03-01', split: { mode: 'even' } },
+  });
+  assert.equal(added.data.settlement.transfers.length, 1);
+  assert.deepEqual(added.data.settlement.settlements, []);
+
+  // 검증 오류
+  assert.equal((await call(`/api/trips/${trip.id}/settlements`, { method: 'POST', body: { fromId: b.id, toId: b.id, amount: 1000 } })).status, 400, '같은 사람');
+  assert.equal((await call(`/api/trips/${trip.id}/settlements`, { method: 'POST', body: { fromId: 'ptc_none', toId: a.id, amount: 1000 } })).status, 400, '없는 참여자');
+  assert.equal((await call(`/api/trips/${trip.id}/settlements`, { method: 'POST', body: { fromId: b.id, toId: a.id, amount: 0 } })).status, 400, '0원');
+  assert.equal((await call(`/api/trips/${trip.id}/settlements`, { method: 'POST', body: { fromId: b.id, toId: a.id, amount: 1000 } })).data.settlement.settlements.length, 1, '금액 검증 뒤 정상 기록');
+  const first = (await call(`/api/trips/${trip.id}`)).data.settlement.settlements[0];
+  await call(`/api/trips/${trip.id}/settlements/${first.id}`, { method: 'DELETE' });
+  assert.equal((await call('/api/trips/trp_none/settlements', { method: 'POST', body: { fromId: b.id, toId: a.id, amount: 1000 } })).status, 404);
+
+  // 일부만 정산 완료 → 남은 송금만 안내
+  const posted = await call(`/api/trips/${trip.id}/settlements`, { method: 'POST', body: { fromId: b.id, toId: a.id, amount: 100000 } });
+  assert.equal(posted.status, 201);
+  assert.equal(posted.data.settlement.settlements.length, 1);
+  const rec = posted.data.settlement.settlements[0];
+  assert.match(rec.id, /^stl_/);
+  assert.equal(rec.fromId, b.id);
+  assert.equal(rec.toId, a.id);
+  assert.equal(rec.amount, 100000);
+  assert.equal(rec.from.name, b.name);
+  assert.equal(rec.to.name, a.name);
+  assert.match(rec.createdAt, /^\d{4}-\d{2}-\d{2}T/);
+  assert.equal(posted.data.settlement.transfers.length, 1);
+  assert.equal(posted.data.settlement.transfers[0].amount, 35000, '보낸 100,000원을 빼고 35,000원만 남는다');
+  assert.equal(posted.data.settlement.participants.find((p) => p.id === b.id).settledOut, 100000);
+  assert.equal(posted.data.settlement.participants.find((p) => p.id === a.id).settledIn, 100000);
+  assert.equal(posted.data.settlements.length, 1, 'trip 원본에도 기록이 남는다');
+
+  // 파일에도 저장된다
+  const raw = JSON.parse(fs.readFileSync(path.join(dir, 'data', 'trips.json'), 'utf8'));
+  const stored = raw.trips.find((t) => t.id === trip.id);
+  assert.equal(stored.settlements.length, 1);
+
+  // 지출을 더 넣어도 이미 보낸 금액은 그대로 반영
+  const later = await call(`/api/trips/${trip.id}/expenses`, {
+    method: 'POST',
+    body: { title: '택시', amount: 45000, currency: 'base', payerId: b.id, date: '2028-03-02', split: { mode: 'even' } },
+  });
+  assert.equal(later.data.settlement.totalKrw, 315000);
+  assert.equal(later.data.settlement.transfers.length, 1);
+  assert.equal(later.data.settlement.transfers[0].amount, 12500);
+  assert.equal(later.data.settlement.transfers[0].from.id, b.id);
+  assert.equal(later.data.settlement.participants.find((p) => p.id === a.id).settledIn, 100000, '기록은 새 지출 뒤에도 유지');
+
+  // 삭제 → 송금 안내로 복원 (남은 45,000원 지출까지 포함해 다시 계산)
+  const removed = await call(`/api/trips/${trip.id}/settlements/${rec.id}`, { method: 'DELETE' });
+  assert.equal(removed.status, 200);
+  assert.deepEqual(removed.data.settlement.settlements, []);
+  assert.equal(removed.data.settlement.participants.find((p) => p.id === a.id).settledIn, 0);
+  assert.equal(removed.data.settlement.transfers[0].amount, 112500);
+  assert.equal(removed.data.settlement.transfers[0].from.id, b.id);
+  assert.equal((await call(`/api/trips/${trip.id}/settlements/${rec.id}`, { method: 'DELETE' })).status, 404, '이미 지운 기록은 404');
+  assert.equal((await call(`/api/trips/${trip.id}/settlements/stl_nope`, { method: 'DELETE' })).status, 404);
+});
+
+test('예전 저장 데이터(송금 기록 칸 없음)도 그대로 열리고 settlements=[] 로 맞춘다', async () => {
+  const legacyDir = path.join(dir, 'legacy');
+  fs.mkdirSync(legacyDir, { recursive: true });
+  fs.writeFileSync(path.join(legacyDir, 'trips.json'), JSON.stringify({
+    trips: [{
+      id: 'trp_legacy', code: 'LEGC01', name: '예전 여행', subtitle: '', startDate: '2026-01-01', endDate: '2026-01-02',
+      baseCurrency: 'KRW', localCurrency: 'EUR', exchangeRate: 1500,
+      participants: [{ id: 'lt_a', name: 'A', type: 'person', adults: 1, kids: 0 }, { id: 'lt_b', name: 'B', type: 'person', adults: 1, kids: 0 }],
+      expenses: [{ id: 'le_1', title: '식사', amount: 30000, currency: 'base', payerId: 'lt_a', date: '2026-01-01', split: { mode: 'even' } }],
+      itinerary: [], version: 3, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
+    }],
+  }));
+  const legacyStore = new JsonStore(legacyDir);
+  await legacyStore.load();
+  const t = legacyStore.snapshot().trips[0];
+  assert.deepEqual(t.settlements, [], '없던 칸이 []로 채워진다');
+  assert.equal(toClient(t).settlement.transfers[0].amount, 15000, '정산은 그대로 계산된다');
 });

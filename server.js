@@ -15,6 +15,7 @@ const {
   createTrip,
   tripPatch,
   expenseInput,
+  settlementInput,
   itineraryInput,
   participantInput,
   defaultParticipants,
@@ -377,6 +378,45 @@ function createApp(store, options = {}) {
         const idx = t.expenses.findIndex((x) => x.id === req.params.eid);
         if (idx < 0) throw new HttpError(404, '지출을 찾을 수 없습니다.');
         t.expenses.splice(idx, 1);
+        stamp(t);
+        return t;
+      });
+      ok(res, toClient(trip));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ── 송금 기록(정산 완료) ───────────────────────────────
+  // 정산 탭의 송금 안내에서 '정산'을 누르면 그 송금을 기록한다.
+  // 기록된 금액은 차액 계산에서 빼고(이미 보냈으므로), 남은 차액만 다시 계산된다.
+  app.post('/api/trips/:id/settlements', async (req, res, next) => {
+    try {
+      const trip = await store.write((state) => {
+        const t = state.trips.find((x) => x.id === req.params.id) || state.trips.find((x) => x.code === String(req.params.id).toUpperCase());
+        if (!t) throw new HttpError(404, '여행을 찾을 수 없습니다.');
+        const data = settlementInput(req.body, t.participants);
+        if (!Array.isArray(t.settlements)) t.settlements = [];
+        t.settlements.push({ id: newId('stl'), ...data, createdAt: new Date().toISOString() });
+        stamp(t);
+        return t;
+      });
+      ok(res, toClient(trip), 201);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/trips/:id/settlements/:sid', async (req, res, next) => {
+    try {
+      const trip = await store.write((state) => {
+        const t = state.trips.find((x) => x.id === req.params.id) || state.trips.find((x) => x.code === String(req.params.id).toUpperCase());
+        if (!t) throw new HttpError(404, '여행을 찾을 수 없습니다.');
+        const list = Array.isArray(t.settlements) ? t.settlements : [];
+        const idx = list.findIndex((s) => s.id === req.params.sid);
+        if (idx < 0) throw new HttpError(404, '송금 기록을 찾을 수 없습니다.');
+        list.splice(idx, 1);
+        t.settlements = list;
         stamp(t);
         return t;
       });

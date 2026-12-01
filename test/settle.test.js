@@ -230,3 +230,91 @@ test('여러 지출에서도 부담 합계 = 총 지출 (반올림 누적 없음
   assert.equal(total, s.totalKrw);
   assert.equal(s.participants.reduce((a, p) => a + p.net, 0), 0);
 });
+
+// ── 송금 기록(정산 완료) ──────────────────────────────────
+const lodge = { id: 'e1', title: '숙소', amount: 180, currency: 'local', payerId: 'a', date: '2026-12-19', split: { mode: 'even' } };
+const settled = (fromId, toId, amount, id = 'stl1') => ({ id, fromId, toId, amount, createdAt: '2026-12-19T10:00:00.000Z' });
+
+test('송금 기록: 정산 완료한 금액은 남은 송금에서 빠지고 참여자 행에 보냄·받음이 남는다', () => {
+  const before = settleTrip(baseTrip({ expenses: [lodge] }));
+  assert.equal(before.transfers.length, 1);
+  assert.equal(before.transfers[0].amount, 135000);
+  assert.deepEqual(before.settlements, [], '기록이 없으면 빈 목록');
+
+  // 일부만 보냄 → 남은 35,000원만 송금 안내에 남는다
+  const partial = settleTrip(baseTrip({ expenses: [lodge], settlements: [settled('b', 'a', 100000)] }));
+  assert.equal(partial.transfers.length, 1);
+  assert.equal(partial.transfers[0].from.id, 'b');
+  assert.equal(partial.transfers[0].to.id, 'a');
+  assert.equal(partial.transfers[0].amount, 35000);
+  assert.equal(partial.participants.find((p) => p.id === 'a').net, 35000);
+  assert.equal(partial.participants.find((p) => p.id === 'a').settledIn, 100000);
+  assert.equal(partial.participants.find((p) => p.id === 'a').settledOut, 0);
+  assert.equal(partial.participants.find((p) => p.id === 'b').settledOut, 100000);
+
+  // 다 보냄 → 송금 안내 0건, 차액 합계 0
+  const full = settleTrip(baseTrip({ expenses: [lodge], settlements: [settled('b', 'a', 135000)] }));
+  assert.deepEqual(full.transfers, []);
+  assert.equal(full.participants.reduce((s, p) => s + p.net, 0), 0);
+  assert.equal(full.participants.every((p) => p.net === 0), true);
+  assert.equal(full.settlements.length, 1);
+  assert.equal(full.settlements[0].from.name, 'B가족');
+  assert.equal(full.settlements[0].to.name, 'A가족');
+  assert.equal(full.settlements[0].amount, 135000);
+  assert.equal(full.totalKrw, 270000, '송금 기록은 총 지출을 바꾸지 않는다');
+});
+
+test('중간에 정산을 마친 뒤 새 지출이 생겨도 이미 보낸 금액을 빼고 남은 차액만 계산한다', () => {
+  const before = settleTrip(baseTrip({ expenses: [lodge], settlements: [settled('b', 'a', 100000)] }));
+  assert.equal(before.transfers[0].amount, 35000);
+
+  const later = { id: 'e2', title: '택시', amount: 45000, currency: 'base', payerId: 'b', date: '2026-12-20', split: { mode: 'even' } };
+  const after = settleTrip(baseTrip({ expenses: [lodge, later], settlements: [settled('b', 'a', 100000)] }));
+  // 총 315,000원 · 부담 a 157,500 / b 157,500 · 낸 돈 a 270,000 / b 45,000
+  // 이미 b→a 100,000을 보냈으므로 남은 차액은 b가 a에게 12,500원
+  assert.equal(after.totalKrw, 315000);
+  assert.equal(after.participants.find((p) => p.id === 'a').burden, 157500);
+  assert.equal(after.participants.find((p) => p.id === 'a').net, 12500);
+  assert.equal(after.participants.find((p) => p.id === 'b').net, -12500);
+  assert.equal(after.transfers.length, 1);
+  assert.equal(after.transfers[0].from.id, 'b');
+  assert.equal(after.transfers[0].to.id, 'a');
+  assert.equal(after.transfers[0].amount, 12500);
+});
+
+test('여러 건 중 일부만 정산 완료하면 남은 송금만 안내한다 (친구 5명)', () => {
+  const trip = {
+    baseCurrency: 'KRW',
+    localCurrency: 'KRW',
+    exchangeRate: 1,
+    participants: friends.participants,
+    itinerary: [],
+    expenses: [
+      { id: 'e1', title: '숙소', amount: 300000, currency: 'base', payerId: 'f1', date: '2026-12-01', split: { mode: 'even' } },
+      { id: 'e2', title: '택시', amount: 90000, currency: 'base', payerId: 'f2', date: '2026-12-01', split: { mode: 'select', participantIds: ['f1', 'f2', 'f3'] } },
+    ],
+  };
+  const before = settleTrip(trip);
+  assert.equal(before.transfers.length, 3);
+  const first = before.transfers[0];
+  const after = settleTrip({ ...trip, settlements: [settled(first.from.id, first.to.id, first.amount)] });
+  assert.equal(after.transfers.length, 2, '한 건 정산하면 송금이 하나 줄어든다');
+  assert.equal(after.transfers.reduce((a, x) => a + x.amount, 0), 210000 - first.amount);
+  assert.ok(after.participants.find((p) => p.id === first.from.id).settledOut === first.amount);
+  assert.ok(after.participants.find((p) => p.id === first.to.id).settledIn === first.amount);
+});
+
+test('참여자가 사라진 송금 기록과 0원·같은 사람 기록은 계산에서 조용히 빠진다', () => {
+  const base = settleTrip(baseTrip({ expenses: [lodge] }));
+  const weird = settleTrip(baseTrip({
+    expenses: [lodge],
+    settlements: [
+      settled('ghost', 'a', 50000, 'stl_x'),
+      settled('b', 'b', 50000, 'stl_y'),
+      settled('b', 'a', 0, 'stl_z'),
+    ],
+  }));
+  assert.equal(weird.transfers.length, base.transfers.length);
+  assert.equal(weird.transfers[0].amount, base.transfers[0].amount);
+  assert.deepEqual(weird.settlements, [], '유효하지 않은 기록은 목록에도 남기지 않는다');
+});
