@@ -19,6 +19,8 @@ const {
   itineraryInput,
   participantInput,
   defaultParticipants,
+  lockMissingExpenseRates,
+  releaseExpenseRates,
   toClient,
   summary,
   seedTrip,
@@ -217,8 +219,14 @@ function createApp(store, options = {}) {
       const result = await store.write((state) => {
         const trip = state.trips.find((t) => t.id === req.params.id) || state.trips.find((t) => t.code === String(req.params.id).toUpperCase());
         if (!trip) throw new HttpError(404, '여행을 찾을 수 없습니다.');
+        const prevRate = Number(trip.exchangeRate) || 0;
+        // 이미 정산을 마친 여행: 환율이 바뀌기 전에 지출 환율을 고정하지 않았던(예전 데이터) 외화 지출은
+        // 바뀌기 직전 환율로 고정해, 화면에 보이던 정산 금액이 흔들리지 않게 한다.
+        const settledBefore = Array.isArray(trip.settlements) && trip.settlements.length > 0;
         const patch = tripPatch(trip, req.body);
+        const rateChanged = patch.exchangeRate != null && patch.exchangeRate !== prevRate;
         Object.assign(trip, patch);
+        if (settledBefore && rateChanged) lockMissingExpenseRates(trip, prevRate);
         stamp(trip);
         return trip;
       });
@@ -398,6 +406,8 @@ function createApp(store, options = {}) {
         const data = settlementInput(req.body, t.participants);
         if (!Array.isArray(t.settlements)) t.settlements = [];
         t.settlements.push({ id: newId('stl'), ...data, createdAt: new Date().toISOString() });
+        // 정산 완료 시점의 환율을 외화 지출에 고정 — 나중에 환율을 바꿔도 정산 금액이 흔들리지 않는다.
+        lockMissingExpenseRates(t, t.exchangeRate);
         stamp(t);
         return t;
       });
@@ -417,6 +427,17 @@ function createApp(store, options = {}) {
         if (idx < 0) throw new HttpError(404, '송금 기록을 찾을 수 없습니다.');
         list.splice(idx, 1);
         t.settlements = list;
+        // 정산 완료를 취소하면 그 시점에 고정했던 환율을 다시 풀어 최신 환율이 반영되게 한다.
+        // 남은 정산 완료가 있으면 그 뒤에 추가된 지출만 푼다(이미 정산된 지출은 그대로).
+        if (!list.length) {
+          releaseExpenseRates(t);
+        } else {
+          const latest = list.reduce((max, s) => {
+            const at = String((s && s.createdAt) || '');
+            return at > max ? at : max;
+          }, '');
+          if (latest) releaseExpenseRates(t, { after: latest });
+        }
         stamp(t);
         return t;
       });

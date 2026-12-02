@@ -564,3 +564,113 @@ test('예전 저장 데이터(송금 기록 칸 없음)도 그대로 열리고 s
   assert.deepEqual(t.settlements, [], '없던 칸이 []로 채워진다');
   assert.equal(toClient(t).settlement.transfers[0].amount, 15000, '정산은 그대로 계산된다');
 });
+
+// ── 정산 금액을 환율 변경에서 보호 (lockedRate) ──────────────────────
+test('정산 완료 뒤 환율을 바꿔도 정산 금액·딱 맞아요가 유지되고, 새 지출만 새 환율을 쓴다', async () => {
+  const trip = await newTrip({
+    name: '환율 고정 테스트', startDate: '2028-04-01', endDate: '2028-04-03', localCurrency: 'EUR', exchangeRate: 1500, template: 'twoFamilies',
+  });
+  const [a, b] = trip.participants;
+  const created = await call(`/api/trips/${trip.id}/expenses`, {
+    method: 'POST',
+    body: { title: '숙소', amount: 180, currency: 'local', payerId: a.id, date: '2028-04-01', split: { mode: 'even' } },
+  });
+  const expId = created.data.expenses[0].id;
+  assert.equal(created.data.settlement.totalKrw, 270000);
+  assert.equal(created.data.expenses[0].lockedRate, undefined, '정산 전에는 환율을 고정하지 않는다');
+
+  // 정산 완료 → 이 시점 환율(1,500원)이 지출에 고정된다
+  const done = await call(`/api/trips/${trip.id}/settlements`, { method: 'POST', body: { fromId: b.id, toId: a.id, amount: 135000 } });
+  assert.equal(done.status, 201);
+  assert.deepEqual(done.data.settlement.transfers, []);
+  assert.equal(done.data.expenses.find((e) => e.id === expId).lockedRate, 1500, '정산 완료 시점 환율이 고정');
+
+  // 환율 변경 → 정산 완료된 지출은 그때 환율 그대로, 딱 맞아요 유지
+  const patched = await call(`/api/trips/${trip.id}`, { method: 'PATCH', body: { exchangeRate: 1600 } });
+  assert.equal(patched.status, 200);
+  assert.equal(patched.data.exchangeRate, 1600);
+  assert.equal(patched.data.settlement.totalKrw, 270000, '환율을 바꿔도 정산 완료된 지출 금액은 그대로');
+  assert.deepEqual(patched.data.settlement.transfers, [], '딱 맞아요 유지');
+  assert.equal(patched.data.expenses.find((e) => e.id === expId).lockedRate, 1500);
+
+  // 새 외화 지출은 바뀐 환율(1,600원)로 계산 → 그 차액만 송금 안내에 뜬다
+  const added = await call(`/api/trips/${trip.id}/expenses`, {
+    method: 'POST',
+    body: { title: '택시', amount: 10, currency: 'local', payerId: b.id, date: '2028-04-02', split: { mode: 'even' } },
+  });
+  const taxi = added.data.expenses.find((e) => e.title === '택시');
+  assert.equal(taxi.krw, 16000, '새 지출은 1,600원 × 10 EUR');
+  assert.equal(taxi.lockedRate, undefined, '새 지출은 아직 고정 전');
+  assert.equal(added.data.settlement.totalKrw, 286000);
+  assert.equal(added.data.settlement.transfers.length, 1);
+  assert.equal(added.data.settlement.transfers[0].from.id, a.id);
+  assert.equal(added.data.settlement.transfers[0].to.id, b.id);
+  assert.equal(added.data.settlement.transfers[0].amount, 8000, '새 지출 부담분 8,000원만 남는다');
+});
+
+test('정산 완료를 취소하면 환율 고정이 풀려 최신 환율이 다시 반영된다', async () => {
+  const trip = await newTrip({
+    name: '환율 고정 해제 테스트', startDate: '2028-05-01', endDate: '2028-05-03', localCurrency: 'EUR', exchangeRate: 1500, template: 'twoFamilies',
+  });
+  const [a, b] = trip.participants;
+  await call(`/api/trips/${trip.id}/expenses`, {
+    method: 'POST',
+    body: { title: '숙소', amount: 180, currency: 'local', payerId: a.id, date: '2028-05-01', split: { mode: 'even' } },
+  });
+  const done = await call(`/api/trips/${trip.id}/settlements`, { method: 'POST', body: { fromId: b.id, toId: a.id, amount: 135000 } });
+  const rec = done.data.settlement.settlements[0];
+  const at1600 = await call(`/api/trips/${trip.id}`, { method: 'PATCH', body: { exchangeRate: 1600 } });
+  assert.equal(at1600.data.settlement.totalKrw, 270000);
+  assert.deepEqual(at1600.data.settlement.transfers, []);
+
+  // 취소 → 고정 해제 → 1,600원으로 다시 계산되고 송금 안내도 다시 생긴다
+  const undone = await call(`/api/trips/${trip.id}/settlements/${rec.id}`, { method: 'DELETE' });
+  assert.equal(undone.status, 200);
+  assert.equal(undone.data.expenses[0].lockedRate, undefined, '고정이 풀린다');
+  assert.equal(undone.data.settlement.totalKrw, 288000, '최신 환율 1,600원 반영');
+  assert.equal(undone.data.settlement.transfers.length, 1);
+  assert.equal(undone.data.settlement.transfers[0].amount, 144000);
+  const raw = JSON.parse(fs.readFileSync(path.join(dir, 'data', 'trips.json'), 'utf8'));
+  const stored = raw.trips.find((x) => x.id === trip.id);
+  assert.equal(stored.expenses[0].lockedRate, undefined, '파일에도 고정이 남지 않는다');
+});
+
+test('예전처럼 정산만 하고 환율을 고정하지 못한 지출도 환율 변경 때 이전 환율로 보호된다', async () => {
+  const trip = await newTrip({
+    name: '예전 데이터 보호 테스트', startDate: '2028-06-01', endDate: '2028-06-03', localCurrency: 'EUR', exchangeRate: 1500, template: 'twoFamilies',
+  });
+  const [a, b] = trip.participants;
+  await call(`/api/trips/${trip.id}/expenses`, {
+    method: 'POST',
+    body: { title: '숙소', amount: 180, currency: 'local', payerId: a.id, date: '2028-06-01', split: { mode: 'even' } },
+  });
+  await call(`/api/trips/${trip.id}/settlements`, { method: 'POST', body: { fromId: b.id, toId: a.id, amount: 135000 } });
+
+  // 이번 패치 전에 저장된 데이터처럼 고정값을 지운다
+  await store.write((state) => {
+    const x = state.trips.find((s) => s.id === trip.id);
+    for (const e of x.expenses) delete e.lockedRate;
+  });
+  const before = (await call(`/api/trips/${trip.id}`)).data;
+  assert.equal(before.settlement.totalKrw, 270000);
+  assert.equal(before.expenses[0].lockedRate, undefined);
+
+  // 환율을 바꾸면 바뀌기 직전 환율(1,500원)로 고정해 화면 금액을 지킨다
+  const patched = await call(`/api/trips/${trip.id}`, { method: 'PATCH', body: { exchangeRate: 1620 } });
+  assert.equal(patched.data.exchangeRate, 1620);
+  assert.equal(patched.data.expenses[0].lockedRate, 1500, '바뀌기 직전 환율로 고정');
+  assert.equal(patched.data.settlement.totalKrw, 270000);
+  assert.deepEqual(patched.data.settlement.transfers, []);
+
+  // 정산 완료가 없는 여행은 지금처럼 새 환율로 계산된다
+  const fresh = await newTrip({
+    name: '미정산 환율 테스트', startDate: '2028-06-05', endDate: '2028-06-06', localCurrency: 'EUR', exchangeRate: 1500, template: 'twoFamilies',
+  });
+  await call(`/api/trips/${fresh.id}/expenses`, {
+    method: 'POST',
+    body: { title: '입장권', amount: 100, currency: 'local', payerId: fresh.participants[0].id, date: '2028-06-05', split: { mode: 'even' } },
+  });
+  const repriced = await call(`/api/trips/${fresh.id}`, { method: 'PATCH', body: { exchangeRate: 1620 } });
+  assert.equal(repriced.data.expenses[0].lockedRate, undefined, '미정산 지출은 고정하지 않는다');
+  assert.equal(repriced.data.settlement.totalKrw, 162000, '미정산 지출은 새 환율로');
+});

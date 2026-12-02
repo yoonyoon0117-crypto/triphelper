@@ -339,6 +339,43 @@ async function run() {
   assert.equal(await page.locator('.transfer .settle-toggle').first().getAttribute('aria-checked'), 'false', '돌아온 스위치는 OFF');
   await shot(page, '03-4-settle-restored.png');
 
+  // ── 2-2. 정산 완료 뒤 환율 변경 → 정산 금액 유지 ────────
+  step('2-2. 정산 완료 뒤 환율을 바꿔도 정산 금액·딱 맞아요가 그대로');
+  await page.locator('.transfer .settle-toggle').first().click();
+  await page.waitForTimeout(900);
+  const lockedNow = (await api(`/api/trips/${tripBefore.id}`)).data;
+  assert.deepEqual(lockedNow.settlement.transfers, []);
+  assert.equal(lockedNow.expenses[0].lockedRate, 1500, '정산 완료 시점 환율이 지출에 고정');
+
+  // 다른 기기(API)에서 환율을 1,600원으로 바꿈 → 이미 정산한 금액은 그대로여야 한다
+  const patchedRate = await fetch(`${base}/api/trips/${tripBefore.id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ exchangeRate: 1600 }),
+  }).then((r) => r.json());
+  assert.equal(patchedRate.settlement.totalKrw, expectedTotal, '환율을 바꿔도 총 지출 그대로');
+  await page.click('#btnRefresh');
+  await page.waitForTimeout(900);
+  assert.match(await page.textContent('.hero'), /딱 맞아요😆/);
+  assert.doesNotMatch(await page.textContent('.hero'), /한 번만 보내면 정산 끝/, '송금 안내가 다시 생기지 않는다');
+  assert.match(await page.textContent('#view'), /180,000/, '지출 금액도 1,500원 기준 그대로');
+  assert.match(await page.textContent('.summary-link'), /1,600원/, '여행 환율은 새 값으로 표시');
+  await shot(page, '03-5-settle-after-rate-change.png');
+
+  // 되돌리기 — 정산 완료 취소 + 환율 1,500원 (이후 단계는 1,500원 기준)
+  await fetch(`${base}/api/trips/${tripBefore.id}/settlements/${lockedNow.settlement.settlements[0].id}`, { method: 'DELETE' });
+  await fetch(`${base}/api/trips/${tripBefore.id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ exchangeRate: 1500 }),
+  });
+  await page.click('#btnRefresh');
+  await page.waitForTimeout(900);
+  const backTo1500 = (await api(`/api/trips/${tripBefore.id}`)).data;
+  assert.equal(backTo1500.settlement.totalKrw, expectedTotal);
+  assert.equal(backTo1500.settlement.transfers.length, 1, '취소하면 송금 안내로 돌아온다');
+  assert.equal(backTo1500.expenses[0].lockedRate, undefined, '환율 고정도 풀린다');
+
   // ── 3. 인원 변경 재계산 ───────────────────────
   step('3. 인원 변경 → 인원 비례 부담 재계산');
   const beforeA = afterExpense.settlement.participants[0].burden;
@@ -882,7 +919,7 @@ async function run() {
     return null;
   });
   assert.ok(precachedFonts, '폰트 프리캐시 없음 (오프라인 로드 불가)');
-  assert.equal(precachedFonts.cache, 'trip-helper-v17', `캐시 버전: ${precachedFonts.cache}`);
+  assert.equal(precachedFonts.cache, 'trip-helper-v18', `캐시 버전: ${precachedFonts.cache}`);
   console.log(`   프리캐시: ${precachedFonts.cache} → ${precachedFonts.paths.join(', ')}`);
   const viewport = await page.getAttribute('meta[name="viewport"]', 'content');
   assert.match(viewport, /viewport-fit=cover/);

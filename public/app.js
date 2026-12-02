@@ -428,9 +428,12 @@
   }
 
   function previewBurden(draft) {
-    const rate = Number(state.trip.exchangeRate) || 0;
+    // 정산 완료 때 환율이 고정된 지출을 고칠 때는 그 환율로 계산해 정산 금액과 맞춘다
+    const editTarget = draft.id ? (state.trip.expenses || []).find((e) => e.id === draft.id) : null;
+    const locked = Number(editTarget && editTarget.lockedRate) || 0;
+    const rate = locked > 0 ? locked : (Number(state.trip.exchangeRate) || 0);
     const krw = draft.currency === 'base' ? Math.round(numOf(draft.amount)) : Math.round(numOf(draft.amount) * rate);
-    return { krw, burden: distribute(krw, weightsFor(draft.split, state.trip.participants)) };
+    return { krw, rate, burden: distribute(krw, weightsFor(draft.split, state.trip.participants)) };
   }
 
   // ── 서버 상태 반영 ───────────────────────────────────────
@@ -1483,7 +1486,7 @@
               <div class="field" style="flex:1"><label id="stRateLabel" for="stRate">환율 (1 ${esc(t.localCurrency)} = ?원)</label>
                 <input class="input" id="stRate" inputmode="decimal" value="${t.exchangeRate}" /></div>
             </div>
-            <div class="note">환율을 바꾸면 현지 통화 지출이 모두 새 환율로 다시 계산돼요.</div>
+            <div class="note">환율을 바꾸면 아직 정산하지 않은 현지 통화 지출만 새 환율로 다시 계산돼요. 정산 완료된 지출은 그때 환율로 고정돼요.</div>
             <button class="btn small soft st-rate-btn" data-act="st-rate-fetch">네이버 환율 불러오기</button>
             <button class="btn primary" data-act="save-settings">여행 정보 저장</button>
           </div>
@@ -1724,7 +1727,8 @@
   function openExpenseSheet({ expenseId = null, preset = {} } = {}) {
     const t = state.trip;
     const existing = expenseId ? t.expenses.find((e) => e.id === expenseId) : null;
-    const rate = Number(t.exchangeRate) || 1;
+    const lockedRate = Number(existing && existing.lockedRate) || 0;
+    const rate = lockedRate > 0 ? lockedRate : (Number(t.exchangeRate) || 1);
     const draft = existing
       ? {
         id: existing.id,
@@ -1889,7 +1893,7 @@
       if (!v) { $('#exConv').textContent = draft.currency === 'base' ? '원화로 기록해요' : `${t.localCurrency}로 기록해요`; return; }
       $('#exConv').textContent = draft.currency === 'base'
         ? `원화 ${won(v)}${rate ? ` · 현지 약 ${money(v / rate, t.localCurrency)}` : ''}`
-        : `${money(v, t.localCurrency)} · 원화 약 ${won(v * rate)} (1 ${t.localCurrency} = ${nf(rate, 2)}원)`;
+        : `${money(v, t.localCurrency)} · 원화 약 ${won(v * rate)} (1 ${t.localCurrency} = ${nf(rate, 2)}원)${lockedRate > 0 ? ' · 정산 완료 때 환율로 고정' : ''}`;
     }
 
     function renderPreview() {

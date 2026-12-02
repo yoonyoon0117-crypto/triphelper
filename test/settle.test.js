@@ -318,3 +318,32 @@ test('참여자가 사라진 송금 기록과 0원·같은 사람 기록은 계�
   assert.equal(weird.transfers[0].amount, base.transfers[0].amount);
   assert.deepEqual(weird.settlements, [], '유효하지 않은 기록은 목록에도 남기지 않는다');
 });
+
+// ── 정산 완료 시점 환율 고정(lockedRate) ────────────────
+test('lockedRate: 고정된 환율이 여행 환율보다 우선하고, 없으면 현재 환율을 쓴다', () => {
+  const locked = { ...lodge, lockedRate: 1500 };
+  const atNow1500 = settleTrip(baseTrip({ expenses: [locked] }));
+  assert.equal(atNow1500.totalKrw, 270000);
+
+  // 정산 뒤 여행 환율이 1,600원으로 바뀌어도 고정된 1,500원으로 계산
+  const atNow1600 = settleTrip(baseTrip({ exchangeRate: 1600, expenses: [locked] }));
+  assert.equal(atNow1600.totalKrw, 270000);
+  assert.equal(atNow1600.expenses[0].appliedRate, 1500);
+
+  // 고정이 없는 지출은 지금처럼 현재 여행 환율
+  const unlocked = settleTrip(baseTrip({ exchangeRate: 1600, expenses: [{ ...lodge }] }));
+  assert.equal(unlocked.totalKrw, 288000);
+  assert.equal(unlocked.expenses[0].appliedRate, 1600);
+
+  // 원화 지출은 lockedRate 가 있어도 환율을 곱지 않는다
+  const wonExpense = { id: 'e2', title: '기념품', amount: 30000, currency: 'base', payerId: 'b', date: '2026-12-19', split: { mode: 'even' }, lockedRate: 1500 };
+  assert.equal(settleTrip(baseTrip({ exchangeRate: 1600, expenses: [wonExpense] })).totalKrw, 30000);
+});
+
+test('lockedRate: 정산한 뒤 환율이 바뀌어도 딱 맞아요가 유지된다', () => {
+  const expenses = [{ ...lodge, lockedRate: 1500 }];
+  const s = settleTrip(baseTrip({ exchangeRate: 1600, expenses, settlements: [settled('b', 'a', 135000)] }));
+  assert.equal(s.totalKrw, 270000, '정산 완료된 지출은 그때 환율');
+  assert.deepEqual(s.transfers, []);
+  assert.equal(s.participants.every((p) => p.net === 0), true);
+});
