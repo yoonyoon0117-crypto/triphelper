@@ -723,8 +723,8 @@
       expenseSection = expenseTitle + blocks;
     }
 
-    // 순서: 정산할 금액 → 송금 완료 내역 → ＋ 지출 추가하기 → 지출 내역 → 참여자별 정산(맨 아래)
-    return summary + hero + doneCard + addBtn + expenseSection + peopleCard;
+    // 순서: 정산할 금액 → ＋ 지출 추가하기 → 송금 완료 내역 → 지출 내역 → 참여자별 정산(맨 아래)
+    return summary + hero + addBtn + doneCard + expenseSection + peopleCard;
   }
 
   function modeLabel(split) {

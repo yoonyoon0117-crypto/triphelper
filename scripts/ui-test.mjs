@@ -189,7 +189,7 @@ async function run() {
   assert.match(emptyView, /지출 내역/);
   assert.match(emptyView, /아직 지출이 없어요/);
 
-  // 정산 탭 카드 순서: 정산할 금액 → ＋ 지출 추가하기 → 지출 내역 → 참여자별 정산(맨 아래)
+  // 정산 탭 카드 순서: 정산할 금액 → ＋ 지출 추가하기 → (송금 완료 내역) → 지출 내역 → 참여자별 정산(맨 아래)
   const cardOrder = await page.evaluate(() => {
     const nodes = [...document.querySelector('#view').children];
     const find = (fn) => nodes.findIndex(fn);
@@ -288,6 +288,20 @@ async function run() {
   assert.match(await page.textContent('.hero'), /딱 맞아요😆/);
   assert.match(await page.textContent('.hero'), /송금까지 모두 정산 완료됐어요/, '다 정산하면 hero 안내 문구');
   assert.match(await page.textContent('#view'), /송금 완료 내역/, '아래에 송금 완료 내역 섹션');
+  // 송금 완료 내역이 생겨도 순서는 정산 상태 → ＋ 지출 추가하기 → 송금 완료 내역 → 지출 내역
+  const doneOrder = await page.evaluate(() => {
+    const nodes = [...document.querySelector('#view').children];
+    const find = (fn) => nodes.findIndex(fn);
+    return {
+      hero: find((n) => n.classList.contains('hero')),
+      add: find((n) => n.id === 'btnAdd'),
+      done: find((n) => n.classList.contains('done-card')),
+      expenses: find((n) => n.classList.contains('section-title') && n.textContent.includes('지출 내역')),
+    };
+  });
+  assert.ok(doneOrder.add > doneOrder.hero, '지출 추가하기 버튼은 정산 상태 바로 아래');
+  assert.ok(doneOrder.done > doneOrder.add, '송금 완료 내역은 지출 추가하기 아래');
+  assert.ok(doneOrder.expenses > doneOrder.done, '지출 내역은 송금 완료 내역 아래');
   const doneSwitch = page.locator('.done-item .settle-toggle').first();
   assert.equal(await doneSwitch.getAttribute('aria-checked'), 'true', '완료 항목 스위치는 ON');
   assert.match((await doneSwitch.textContent()).replace(/\s+/g, ' '), /정산 완료/);
@@ -868,7 +882,7 @@ async function run() {
     return null;
   });
   assert.ok(precachedFonts, '폰트 프리캐시 없음 (오프라인 로드 불가)');
-  assert.equal(precachedFonts.cache, 'trip-helper-v16', `캐시 버전: ${precachedFonts.cache}`);
+  assert.equal(precachedFonts.cache, 'trip-helper-v17', `캐시 버전: ${precachedFonts.cache}`);
   console.log(`   프리캐시: ${precachedFonts.cache} → ${precachedFonts.paths.join(', ')}`);
   const viewport = await page.getAttribute('meta[name="viewport"]', 'content');
   assert.match(viewport, /viewport-fit=cover/);
