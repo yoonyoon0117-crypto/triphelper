@@ -561,12 +561,12 @@ a { color: var(--sky-d); }
 /* ── 일정 사진 (카드 썸네일 · 모달에서 고르기 · 전체 화면) ── */
 .itn-photos {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-  width: 100%; padding: 1px 0; background: none; text-align: left;
+  width: 100%; padding: 1px 0; text-align: left;
 }
 /* 흰 카드 위에서도 바로 눈에 띄는 📷 — 사진이 있다는 걸 한눈에 */
 .itn-photo-btn {
   display: inline-flex; align-items: center; gap: 4px;
-  flex: none; padding: 2px 2px 2px 0;
+  flex: none; padding: 2px 2px 2px 0; border-radius: 10px;
 }
 .itn-photo-emoji {
   font-size: 24px; line-height: 1;
@@ -577,13 +577,13 @@ a { color: var(--sky-d); }
   color: #5b43b8; /* 라일락 잉크 — 흰 카드에서 대비가 확실한 색 */
   white-space: nowrap;
 }
-.itn-photos:active .itn-photo-btn { opacity: 0.6; }
+.itn-photo-btn:active { opacity: 0.6; }
 .itn-photo-thumbs { display: flex; gap: 6px; min-width: 0; }
 .itn-thumb {
   position: relative; flex: none;
   width: 54px; height: 54px; border-radius: 12px; overflow: hidden;
   background: #eef4f9; border: 1px solid var(--line);
-  display: grid; place-items: center;
+  display: grid; place-items: center; padding: 0;
 }
 .itn-thumb::before {
   content: '📷'; position: absolute;
@@ -601,7 +601,7 @@ a { color: var(--sky-d); }
   background: var(--sky-soft); border-color: var(--sky-line);
 }
 .itn-thumb.is-more::before { content: none; }
-.itn-photos:active .itn-thumb { transform: scale(0.97); }
+.itn-thumb:active { transform: scale(0.97); }
 
 .photo-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; }
 .photo-tile {

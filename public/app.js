@@ -576,6 +576,15 @@
     paintPhotoViewer();
   }
 
+  // 아래쪽 사진 목록에서 바로 고르기 — 이미 열려 있으니 index만 옮기고 다시 그린다
+  function gotoPhoto(index) {
+    const item = (state.trip?.itinerary || []).find((x) => x.id === viewer.itemId);
+    const n = (item && item.photos ? item.photos.length : 0);
+    if (!viewer.open || !n) return;
+    viewer.index = Math.max(0, Math.min(index, n - 1));
+    paintPhotoViewer();
+  }
+
   async function paintPhotoViewer() {
     const trip = state.trip;
     const item = (trip?.itinerary || []).find((x) => x.id === viewer.itemId);
@@ -1383,16 +1392,16 @@
             </div>
             ${it.memo ? `<div class="itn-memo">${esc(it.memo)}</div>` : ''}
             ${(it.photos && it.photos.length) ? `
-            <button class="itn-photos" type="button" data-act="open-photos" data-id="${it.id}" aria-label="사진 ${it.photos.length}장 크게 보기">
-              <span class="itn-photo-btn">
+            <div class="itn-photos">
+              <button class="itn-photo-btn" type="button" data-act="open-photos" data-id="${it.id}" data-idx="0" aria-label="사진 ${it.photos.length}장 크게 보기">
                 <span class="itn-photo-emoji" aria-hidden="true">📷</span>
                 <span class="itn-photo-n">${it.photos.length}</span>
-              </span>
-              <span class="itn-photo-thumbs">
-                ${it.photos.slice(0, 3).map((p) => `<span class="itn-thumb"><img data-photo="${p.id}" data-trip="${t.id}" data-item="${it.id}" data-mime="${p.mime || 'image/jpeg'}" alt="" /></span>`).join('')}
-                ${it.photos.length > 3 ? `<span class="itn-thumb is-more">+${it.photos.length - 3}</span>` : ''}
-              </span>
-            </button>` : ''}
+              </button>
+              <div class="itn-photo-thumbs">
+                ${it.photos.slice(0, 3).map((p, i) => `<button class="itn-thumb" type="button" data-act="open-photos" data-id="${it.id}" data-idx="${i}" aria-label="${i + 1}번째 사진 크게 보기"><img data-photo="${p.id}" data-trip="${t.id}" data-item="${it.id}" data-mime="${p.mime || 'image/jpeg'}" alt="" /></button>`).join('')}
+                ${it.photos.length > 3 ? `<button class="itn-thumb is-more" type="button" data-act="open-photos" data-id="${it.id}" data-idx="3" aria-label="사진 더 보기 — ${it.photos.length}장 중 4번째부터">+${it.photos.length - 3}</button>` : ''}
+              </div>
+            </div>` : ''}
             <div class="itn-actions">
               <a class="mini-btn" href="${esc(mapHref(it))}" target="_blank" rel="noopener noreferrer">구글지도로 열기 ↗</a>
               <button class="mini-btn ghost" data-act="itn-to-expense" data-id="${it.id}">＋ 이 일정 지출 기록</button>
@@ -2862,11 +2871,12 @@
         case 'delete-trip': confirmDeleteTrip(); break;
         case 'edit-expense': openExpenseSheet({ expenseId: id }); break;
         case 'edit-itinerary': openItinerarySheet({ itemId: id }); break;
-        case 'open-photos': openPhotoViewer(id, 0); break;
+        // 카드의 📷·썸네일마다 누른 사진부터 연다 (썸네일 인덱스는 data-idx)
+        case 'open-photos': openPhotoViewer(id, Number(act.dataset.idx) || 0); break;
         case 'close-photos': closePhotoViewer(); break;
         case 'photo-prev': stepPhoto(-1); break;
         case 'photo-next': stepPhoto(1); break;
-        case 'photo-goto': openPhotoViewer(viewer.itemId, Number(id) || 0); break;
+        case 'photo-goto': gotoPhoto(Number(id) || 0); break;
         case 'itn-to-expense': {
           const it = state.trip.itinerary.find((x) => x.id === id);
           if (it) openExpenseSheet({ preset: { title: it.place, date: dayDate(state.trip, it.day), sourceItineraryId: it.id, memo: '' } });

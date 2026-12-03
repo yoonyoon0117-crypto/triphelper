@@ -860,10 +860,21 @@ async function run() {
   await photoCard.screenshot({ path: path.join(SHOT_DIR, 'photo-02b-card-closeup.png') });
   console.log('   📸 photo-02b-card-closeup.png');
 
-  // 사진을 누르면 전체 화면 — 1/2, 다음 사진으로 넘기기
-  await photoCard.locator('.itn-photos').click();
-  await page.waitForSelector('#photoViewer:not([hidden])');
-  await page.waitForFunction(() => { const i = document.querySelector('#pvImg'); return i && i.complete && i.naturalWidth > 0; }, null, { timeout: 20000 });
+  // 사진을 누르면 전체 화면 — 📷 배지는 첫 장부터, 썸네일은 누른 그 사진부터
+  const shownSize = () => page.evaluate(() => {
+    const i = document.querySelector('#pvImg');
+    return { w: i ? i.naturalWidth : 0, h: i ? i.naturalHeight : 0 };
+  });
+  const openFromCard = async (locator) => {
+    await locator.click();
+    await page.waitForSelector('#photoViewer:not([hidden])');
+    await page.waitForFunction(() => { const i = document.querySelector('#pvImg'); return i && i.complete && i.naturalWidth > 0; }, null, { timeout: 20000 });
+  };
+  const thumbBtns = photoCard.locator('.itn-photo-thumbs .itn-thumb');
+  assert.equal(await thumbBtns.count(), 2, '카드에 사진 2장의 썸네일이 각각 하나씩');
+  assert.equal(await thumbBtns.nth(1).getAttribute('data-idx'), '1', '2번째 썸네일은 자기 순서를 갖고 있다');
+
+  await openFromCard(photoCard.locator('.itn-photo-btn'));
   assert.equal(await page.textContent('#pvCount'), '1 / 2');
   await shot(page, 'photo-03-viewer.png');
   await page.click('[data-act="photo-next"]');
@@ -871,6 +882,27 @@ async function run() {
   assert.equal(await page.textContent('#pvCount'), '2 / 2');
   await page.waitForFunction(() => { const i = document.querySelector('#pvImg'); return i && i.complete && i.naturalWidth > 0; });
   await shot(page, 'photo-04-viewer-next.png');
+  await page.click('[data-act="close-photos"]');
+  await page.waitForFunction(() => document.querySelector('#photoViewer').hidden);
+
+  // 2번째 썸네일을 누르면 첫 장이 아니라 그 사진(2/2)으로 바로 열린다
+  await openFromCard(thumbBtns.nth(1));
+  assert.equal(await page.textContent('#pvCount'), '2 / 2', '2번째 썸네일은 2번째 사진으로 열린다');
+  assert.deepEqual(await shownSize(), { w: savedItem.photos[1].w, h: savedItem.photos[1].h }, '전체 화면에 2번째 사진이 뜬다');
+  await shot(page, 'photo-04b-viewer-second-thumb.png');
+  await page.click('[data-act="close-photos"]');
+  await page.waitForFunction(() => document.querySelector('#photoViewer').hidden);
+
+  // 1번째 썸네일은 1/2
+  await openFromCard(thumbBtns.nth(0));
+  assert.equal(await page.textContent('#pvCount'), '1 / 2', '1번째 썸네일은 1번째 사진으로');
+  assert.deepEqual(await shownSize(), { w: savedItem.photos[0].w, h: savedItem.photos[0].h }, '전체 화면에 1번째 사진이 뜬다');
+
+  // 전체 화면 아래 사진 목록에서도 고른 사진으로 바뀐다
+  await page.click('#pvThumbs [data-act="photo-goto"][data-id="1"]');
+  await page.waitForFunction(() => document.querySelector('#pvCount').textContent === '2 / 2', null, { timeout: 10000 });
+  await page.waitForFunction(() => { const i = document.querySelector('#pvImg'); return i && i.complete && i.naturalWidth > 0; }, null, { timeout: 20000 });
+  assert.deepEqual(await shownSize(), { w: savedItem.photos[1].w, h: savedItem.photos[1].h }, '아래 목록에서 고른 사진이 뜬다');
   await page.click('[data-act="close-photos"]');
   await page.waitForFunction(() => document.querySelector('#photoViewer').hidden);
 
@@ -921,7 +953,7 @@ async function run() {
   assert.match(await phPage.textContent('#offlineBar'), /오프라인 모드/);
   assert.equal(await phPage.locator('.itn-photo-n').first().textContent(), '2');
   await shot(phPage, 'photo-05-offline-card.png');
-  await phPage.locator('.itn-photos').first().click();
+  await phPage.locator('.itn-photo-btn').first().click();
   await phPage.waitForSelector('#photoViewer:not([hidden])');
   await phPage.waitForFunction(() => { const i = document.querySelector('#pvImg'); return i && i.complete && i.naturalWidth > 0; }, null, { timeout: 20000 });
   assert.equal(await phPage.textContent('#pvCount'), '1 / 2');
@@ -1119,7 +1151,7 @@ async function run() {
     return null;
   });
   assert.ok(precachedFonts, '폰트 프리캐시 없음 (오프라인 로드 불가)');
-  assert.equal(precachedFonts.cache, 'trip-helper-v19', `캐시 버전: ${precachedFonts.cache}`);
+  assert.equal(precachedFonts.cache, 'trip-helper-v20', `캐시 버전: ${precachedFonts.cache}`);
   console.log(`   프리캐시: ${precachedFonts.cache} → ${precachedFonts.paths.join(', ')}`);
   const viewport = await page.getAttribute('meta[name="viewport"]', 'content');
   assert.match(viewport, /viewport-fit=cover/);
