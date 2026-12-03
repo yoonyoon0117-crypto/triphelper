@@ -114,6 +114,24 @@
     </div>
   </div>
 
+  <!-- 일정 사진 크게 보기 — 카드의 사진을 누르면 전체 화면으로 (오프라인에서도 폰에 저장해 둔 사진으로 열린다) -->
+  <div class="photo-viewer" id="photoViewer" role="dialog" aria-modal="true" aria-label="일정 사진" aria-hidden="true" hidden>
+    <div class="pv-top">
+      <span class="pv-title" id="pvTitle"></span>
+      <span class="pv-count" id="pvCount"></span>
+      <button class="pv-btn" type="button" data-act="close-photos" aria-label="사진 닫기">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+    <div class="pv-stage" id="pvStage">
+      <button class="pv-nav is-prev" type="button" data-act="photo-prev" aria-label="이전 사진">‹</button>
+      <img class="pv-img" id="pvImg" alt="" />
+      <button class="pv-nav is-next" type="button" data-act="photo-next" aria-label="다음 사진">›</button>
+      <div class="pv-msg" id="pvMsg"></div>
+    </div>
+    <div class="pv-thumbs" id="pvThumbs"></div>
+  </div>
+
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 </div>
 <script src="/itinerary-parser.js" defer></script>

@@ -29,6 +29,15 @@ const {
 const { createNaverRateClient, RateLookupError } = require('./lib/rates');
 const { PinGate, PinError } = require('./lib/pin');
 const { parseItinerary } = require('./lib/itinerary-parser');
+const {
+  MAX_PHOTOS_PER_ITEM,
+  MAX_PHOTO_BYTES,
+  MIME_EXT,
+  CONTENTS,
+  PhotoError,
+  createPhotoStore,
+  itemPhotos,
+} = require('./lib/photos');
 
 const PORT = Number(process.env.PORT) || 3000;
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
@@ -43,6 +52,8 @@ function createApp(store, options = {}) {
     dataDir: options.dataDir || DATA_DIR,
     envPin: options.envPin !== undefined ? options.envPin : process.env.APP_PIN,
   });
+  // 일정 사진은 DATA_DIR/photos 아래 파일로 저장한다 (Railway 볼륨 /data → 배포해도 유지)
+  const photos = createPhotoStore(store.dir);
   app.disable('x-powered-by');
   // Railway 같은 프록시 뒤에서도 https(보안 쿠키)·실제 접속 IP 를 알 수 있게
   app.set('trust proxy', 1);
@@ -238,11 +249,14 @@ function createApp(store, options = {}) {
 
   app.delete('/api/trips/:id', async (req, res, next) => {
     try {
-      await store.write((state) => {
-        const idx = state.trips.findIndex((t) => t.id === req.params.id);
+      const removed = await store.write((state) => {
+        const idx = state.trips.findIndex((t) => t.id === req.params.id || t.code === String(req.params.id).toUpperCase());
         if (idx < 0) throw new HttpError(404, '여행을 찾을 수 없습니다.');
-        state.trips.splice(idx, 1);
+        const [trip] = state.trips.splice(idx, 1);
+        return trip;
       });
+      // 여행을 지우면 그 여행의 사진 파일도 함께 지운다(볼륨에 남기지 않음)
+      await photos.removeTrip(removed.id);
       ok(res, { ok: true });
     } catch (err) {
       next(err);
@@ -470,23 +484,31 @@ function createApp(store, options = {}) {
       if (!raw) throw new HttpError(400, '등록할 일정 목록이 필요해요.');
       if (!raw.length) throw new HttpError(400, '등록할 일정이 없어요. 미리보기에서 반영할 일정을 골라 주세요.');
       if (raw.length > 300) throw new HttpError(400, '일정은 한 번에 300개까지 등록할 수 있어요.');
-      const trip = await store.write((state) => {
+      const result = await store.write((state) => {
         const t = state.trips.find((x) => x.id === req.params.id) || state.trips.find((x) => x.code === String(req.params.id).toUpperCase());
         if (!t) throw new HttpError(404, '여행을 찾을 수 없습니다.');
         const ts = new Date().toISOString();
         const items = raw.map((item, i) => {
           try {
-            return { id: newId('itn'), ...itineraryInput(item, null), createdAt: ts, updatedAt: ts };
+            return { id: newId('itn'), ...itineraryInput(item, null), photos: [], createdAt: ts, updatedAt: ts };
           } catch (err) {
             if (err instanceof HttpError) throw new HttpError(400, `${i + 1}번째 일정: ${err.message}`);
             throw err;
           }
         });
-        t.itinerary = body.replaceExisting === true ? items : [...(t.itinerary || []), ...items];
+        const removed = [];
+        if (body.replaceExisting === true) {
+          for (const old of t.itinerary || []) removed.push(...itemPhotos(old));
+          t.itinerary = items;
+        } else {
+          t.itinerary = [...(t.itinerary || []), ...items];
+        }
         stamp(t);
-        return t;
+        return { trip: t, removed };
       });
-      ok(res, { ...toClient(trip), added: raw.length, replaced: body.replaceExisting === true }, 201);
+      // ‘지우고 새로 채우기’로 사라진 일정의 사진 파일도 함께 지운다
+      await photos.removeMany(result.trip.id, result.removed);
+      ok(res, { ...toClient(result.trip), added: raw.length, replaced: body.replaceExisting === true }, 201);
     } catch (err) {
       next(err);
     }
@@ -494,16 +516,18 @@ function createApp(store, options = {}) {
 
   app.post('/api/trips/:id/itinerary', async (req, res, next) => {
     try {
-      const trip = await store.write((state) => {
+      const result = await store.write((state) => {
         const t = state.trips.find((x) => x.id === req.params.id) || state.trips.find((x) => x.code === String(req.params.id).toUpperCase());
         if (!t) throw new HttpError(404, '여행을 찾을 수 없습니다.');
         const data = itineraryInput(req.body, null);
         const ts = new Date().toISOString();
-        t.itinerary.push({ id: newId('itn'), ...data, createdAt: ts, updatedAt: ts });
+        const item = { id: newId('itn'), ...data, photos: [], createdAt: ts, updatedAt: ts };
+        t.itinerary.push(item);
         stamp(t);
-        return t;
+        return { trip: t, item };
       });
-      ok(res, toClient(trip), 201);
+      // createdId — 앱이 새 일정에 바로 사진을 올릴 수 있게 만든 항목 id 를 함께 준다
+      ok(res, { ...toClient(result.trip), createdId: result.item.id }, 201);
     } catch (err) {
       next(err);
     }
@@ -528,16 +552,93 @@ function createApp(store, options = {}) {
 
   app.delete('/api/trips/:id/itinerary/:iid', async (req, res, next) => {
     try {
-      const trip = await store.write((state) => {
+      const result = await store.write((state) => {
         const t = state.trips.find((x) => x.id === req.params.id) || state.trips.find((x) => x.code === String(req.params.id).toUpperCase());
         if (!t) throw new HttpError(404, '여행을 찾을 수 없습니다.');
         const idx = t.itinerary.findIndex((x) => x.id === req.params.iid);
         if (idx < 0) throw new HttpError(404, '일정을 찾을 수 없습니다.');
-        t.itinerary.splice(idx, 1);
+        const [item] = t.itinerary.splice(idx, 1);
         stamp(t);
-        return t;
+        return { trip: t, photos: itemPhotos(item) };
       });
-      ok(res, toClient(trip));
+      // 일정과 함께 올려 둔 사진 파일도 지운다
+      await photos.removeMany(result.trip.id, result.photos);
+      ok(res, toClient(result.trip));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ── 일정 사진 ────────────────────────────────────────────
+  // 사진은 파일로 두고, 일정 항목의 photos 배열에는 메타데이터(id·mime·크기)만 남긴다.
+  // 모두 /api/trips/... 아래라 기존 PIN 잠금을 그대로 지킨다(토큰 없이는 업로드·조회·삭제 불가).
+  // 올리는 본문은 base64 없이 이미지 바이트 그대로 받는다(Content-Type: image/jpeg 등).
+  const photoUpload = express.raw({ type: CONTENTS, limit: MAX_PHOTO_BYTES + 64 * 1024 });
+
+  app.post('/api/trips/:id/itinerary/:iid/photos', photoUpload, async (req, res, next) => {
+    try {
+      const declared = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+      if (!CONTENTS.includes(declared)) {
+        throw new PhotoError(415, 'JPG·PNG·WEBP 사진만 올릴 수 있어요.', 'PHOTO_TYPE');
+      }
+      const result = await store.write(async (state) => {
+        const t = state.trips.find((x) => x.id === req.params.id) || state.trips.find((x) => x.code === String(req.params.id).toUpperCase());
+        if (!t) throw new HttpError(404, '여행을 찾을 수 없습니다.');
+        const item = (t.itinerary || []).find((x) => x.id === req.params.iid);
+        if (!item) throw new HttpError(404, '일정을 찾을 수 없습니다.');
+        const list = itemPhotos(item);
+        if (list.length >= MAX_PHOTOS_PER_ITEM) {
+          throw new HttpError(400, `사진은 일정마다 ${MAX_PHOTOS_PER_ITEM}장까지 올릴 수 있어요.`, { code: 'PHOTO_LIMIT' });
+        }
+        const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        const photo = await photos.save(t.id, buffer, req.headers['content-type'], { width: req.query.w, height: req.query.h });
+        list.push(photo);
+        stamp(t);
+        return { trip: t, photo };
+      });
+      ok(res, { ...toClient(result.trip), photo: result.photo }, 201);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/trips/:id/itinerary/:iid/photos/:pid', (req, res, next) => {
+    try {
+      const trip = requireTrip(req, res);
+      const item = (trip.itinerary || []).find((x) => x.id === req.params.iid);
+      if (!item) throw new HttpError(404, '일정을 찾을 수 없습니다.');
+      const photo = itemPhotos(item).find((p) => p.id === req.params.pid);
+      if (!photo || !MIME_EXT[photo.mime]) throw new HttpError(404, '사진을 찾을 수 없습니다.');
+      res.sendFile(
+        photos.fileFor(trip.id, photo),
+        { headers: { 'Content-Type': photo.mime, 'Cache-Control': 'private, max-age=604800' } },
+        (err) => {
+          if (!err) return;
+          if (res.headersSent) return;
+          next(err.code === 'ENOENT' ? new HttpError(404, '사진 파일을 찾을 수 없습니다.') : err);
+        }
+      );
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/trips/:id/itinerary/:iid/photos/:pid', async (req, res, next) => {
+    try {
+      const result = await store.write((state) => {
+        const t = state.trips.find((x) => x.id === req.params.id) || state.trips.find((x) => x.code === String(req.params.id).toUpperCase());
+        if (!t) throw new HttpError(404, '여행을 찾을 수 없습니다.');
+        const item = (t.itinerary || []).find((x) => x.id === req.params.iid);
+        if (!item) throw new HttpError(404, '일정을 찾을 수 없습니다.');
+        const list = itemPhotos(item);
+        const idx = list.findIndex((p) => p.id === req.params.pid);
+        if (idx < 0) throw new HttpError(404, '사진을 찾을 수 없습니다.');
+        const [photo] = list.splice(idx, 1);
+        stamp(t);
+        return { trip: t, photo };
+      });
+      await photos.remove(result.trip.id, result.photo);
+      ok(res, toClient(result.trip));
     } catch (err) {
       next(err);
     }
@@ -575,6 +676,12 @@ function createApp(store, options = {}) {
     if (err instanceof PinError) {
       return res.status(err.status).json({ error: err.message, code: err.code });
     }
+    if (err instanceof PhotoError) {
+      return res.status(err.status).json({ error: err.message, code: err.code });
+    }
+    if (err && err.type === 'entity.too.large') {
+      return res.status(413).json({ error: '사진은 한 장에 4MB까지 올릴 수 있어요.', code: 'PHOTO_TOO_LARGE' });
+    }
     if (err && err.type === 'entity.parse.failed') {
       return res.status(400).json({ error: '요청 형식이 올바르지 않습니다.' });
     }
@@ -592,6 +699,13 @@ async function start() {
     await store.write((state) => {
       state.trips.push(seedTrip());
     });
+  }
+  // 지난 실행에서 남은 사진 찌꺼기(여행·일정이 사라진 파일)를 한 번 정리한다
+  try {
+    const cleaned = await createPhotoStore(DATA_DIR).sweep(store.snapshot().trips);
+    if (cleaned) console.log(`[family-trip] 쓰이지 않는 사진 파일 ${cleaned}개를 정리했어요.`);
+  } catch (err) {
+    console.warn('[family-trip] 사진 정리를 건너뛰었어요:', err.message);
   }
   const pin = new PinGate({ dataDir: DATA_DIR, envPin: process.env.APP_PIN });
   if (pin.locked) console.log(`[family-trip] 잠금 켜짐 (${pin.envPin ? 'APP_PIN 환경변수' : path.join(DATA_DIR, 'pin.json')})`);

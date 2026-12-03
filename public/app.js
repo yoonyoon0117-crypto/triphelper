@@ -9,6 +9,12 @@
   const LS_OFFLINE = 'triphelper_offline_cache_v1';
   // 데이터 아끼기(수동 동기화) — 기기별로 기억하는 스위치. 켜 두면 5초 자동 확인을 멈춘다.
   const LS_DATA_SAVER = 'triphelper_data_saver_v1';
+  // 일정 사진 — 사진 파일은 IndexedDB 에 blob 으로 저장한다(localStorage 5MB 제한 회피).
+  const PHOTO_DB = 'triphelper-photos-v1';
+  const PHOTO_STORE = 'photos';
+  const MAX_PHOTOS = 5; // 일정 하나에 올릴 수 있는 사진 수 (서버와 같은 값)
+  const PHOTO_MAX_EDGE = 1600; // 긴 변 1600px — 바우처 글씨·QR 코드가 읽히면서 용량은 작게
+  const PHOTO_QUALITY = 0.85;
   const WEEK = ['일', '월', '화', '수', '목', '금', '토'];
   // 트렌디한 파스텔 틴트 팔레트 — 배경 / 은은한 테두리 / 선명한 포인트 글자
   const PALETTE = [
@@ -216,6 +222,12 @@
     const tripsById = {};
     for (const [id, trip] of Object.entries(prev.tripsById)) if (ids.has(id)) tripsById[id] = trip;
     cacheWrite({ ...prev, v: 1, savedAt: new Date().toISOString(), trips: list, tripsById });
+    // 서버에서 사라진 여행의 사진도 폰에서 정리(다른 기기에서 지운 여행)
+    for (const id of Object.keys(prev.tripsById || {})) {
+      if (ids.has(id)) continue;
+      releaseTripPhotoUrls(id);
+      photoCache.removeTrip(id);
+    }
   }
   function cacheSaveTrip(trip) {
     if (!trip || !trip.id) return;
@@ -265,13 +277,399 @@
     if (!res.ok) {
       // 토큰이 만료됐거나 PIN 이 바뀌면 → 잠금 화면을 다시 띄우고 폰에 저장한 내용도 지운다
       if (res.status === 401 && data && (data.code === 'PIN_REQUIRED' || data.code === 'PIN_WRONG')) {
-        setPinToken(null);
-        cacheClear();
-        if (!lock.open) openLock('비밀번호를 다시 한 번 입력해 주세요.');
+        handlePinInvalid('비밀번호를 다시 한 번 입력해 주세요.');
       }
       const err = new Error((data && data.error) || '요청을 처리하지 못했어요.');
       err.status = res.status;
       err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  // PIN 이 바뀌었거나 토큰이 만료됨 — 기기에 저장해 둔 여행·사진도 함께 지우고 잠금 화면을 띄운다.
+  function handlePinInvalid(message) {
+    setPinToken(null);
+    cacheClear();
+    photoSignature = '';
+    try { photoCache.clear(); } catch { /* ignore */ }
+    releasePhotoUrls();
+    closePhotoViewer();
+    if (!lock.open) openLock(message || '비밀번호를 다시 한 번 입력해 주세요.');
+  }
+
+  // ── 일정 사진: 폰 저장소(IndexedDB) ─────────────────────
+  //  · 사진은 /api 로만 받을 수 있어(PIN 토큰 필요) <img src="/api/..."> 만으로는 못 그린다.
+  //    → fetch 로 받아 blob 을 IndexedDB 에 넣고, 화면에는 URL.createObjectURL(blob) 로 그린다.
+  //  · 업로드 직후·온라인 동기화 때 미리 받아 두므로, 한 번 열어 둔 여행은 비행기 모드에서도 사진이 보인다.
+  const photoCache = (() => {
+    let dbPromise = null;
+    const keyOf = (tripId, photoId) => `${tripId}:${photoId}`;
+    function db() {
+      if (dbPromise) return dbPromise;
+      dbPromise = new Promise((resolve) => {
+        if (typeof indexedDB === 'undefined') { resolve(null); return; }
+        let req;
+        try { req = indexedDB.open(PHOTO_DB, 1); } catch { resolve(null); return; }
+        req.onupgradeneeded = () => {
+          const d = req.result;
+          if (!d.objectStoreNames.contains(PHOTO_STORE)) {
+            const os = d.createObjectStore(PHOTO_STORE, { keyPath: 'key' });
+            os.createIndex('tripId', 'tripId');
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+        req.onblocked = () => resolve(null);
+      });
+      return dbPromise;
+    }
+    async function get(tripId, photoId) {
+      const d = await db();
+      if (!d) return null;
+      return new Promise((resolve) => {
+        try {
+          const req = d.transaction(PHOTO_STORE, 'readonly').objectStore(PHOTO_STORE).get(keyOf(tripId, photoId));
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => resolve(null);
+        } catch { resolve(null); }
+      });
+    }
+    async function put(record) {
+      const d = await db();
+      if (!d) return;
+      return new Promise((resolve) => {
+        try {
+          const tx = d.transaction(PHOTO_STORE, 'readwrite');
+          tx.objectStore(PHOTO_STORE).put(record);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
+        } catch { resolve(); }
+      });
+    }
+    async function remove(tripId, photoId) {
+      const d = await db();
+      if (!d) return;
+      return new Promise((resolve) => {
+        try {
+          const tx = d.transaction(PHOTO_STORE, 'readwrite');
+          tx.objectStore(PHOTO_STORE).delete(keyOf(tripId, photoId));
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        } catch { resolve(); }
+      });
+    }
+    async function all() {
+      const d = await db();
+      if (!d) return [];
+      return new Promise((resolve) => {
+        try {
+          const req = d.transaction(PHOTO_STORE, 'readonly').objectStore(PHOTO_STORE).getAll();
+          req.onsuccess = () => resolve(req.result || []);
+          req.onerror = () => resolve([]);
+        } catch { resolve([]); }
+      });
+    }
+    return {
+      keyOf,
+      get,
+      put,
+      remove,
+      all,
+      async removeTrip(tripId) {
+        const rows = await all();
+        for (const row of rows) if (row.tripId === tripId) await remove(tripId, row.photoId);
+      },
+      /** 서버 목록에서 사라진 여행의 사진을 폰에서도 정리 */
+      async pruneTrips(keepIds) {
+        const keep = new Set(keepIds || []);
+        const rows = await all();
+        let n = 0;
+        for (const row of rows) {
+          if (keep.has(row.tripId)) continue;
+          await remove(row.tripId, row.photoId);
+          n += 1;
+        }
+        return n;
+      },
+      async clear() {
+        const d = await db();
+        if (!d) return;
+        return new Promise((resolve) => {
+          try {
+            const tx = d.transaction(PHOTO_STORE, 'readwrite');
+            tx.objectStore(PHOTO_STORE).clear();
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+          } catch { resolve(); }
+        });
+      },
+    };
+  })();
+
+  // 화면에 그린 사진의 objectURL — 새로 그릴 때 깔끔히 돌려준다.
+  const photoUrls = new Map();
+  function releasePhotoUrls() {
+    for (const url of photoUrls.values()) {
+      try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+    }
+    photoUrls.clear();
+  }
+  function releaseTripPhotoUrls(tripId) {
+    for (const [key, url] of [...photoUrls.entries()]) {
+      if (!key.startsWith(`${tripId}:`)) continue;
+      try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+      photoUrls.delete(key);
+    }
+  }
+  function urlForBlob(key, blob) {
+    if (!blob) return null;
+    const old = photoUrls.get(key);
+    if (old) return old;
+    let url;
+    try { url = URL.createObjectURL(blob); } catch { return null; }
+    photoUrls.set(key, url);
+    return url;
+  }
+
+  async function fetchPhotoBlob(tripId, itemId, photo) {
+    const res = await fetch(`${API}/trips/${tripId}/itinerary/${itemId}/photos/${photo.id}`, { headers: pinHeaders() });
+    if (!res.ok) {
+      if (res.status === 401) handlePinInvalid();
+      throw new Error('사진을 불러오지 못했어요.');
+    }
+    const blob = await res.blob();
+    await photoCache.put({
+      key: photoCache.keyOf(tripId, photo.id),
+      tripId,
+      itemId,
+      photoId: photo.id,
+      mime: photo.mime || blob.type || 'image/jpeg',
+      blob,
+      savedAt: new Date().toISOString(),
+    });
+    return blob;
+  }
+
+  // 폰 저장소 → (없으면) 서버 → 그래도 없으면 null (오프라인에서 아직 안 받아 둔 사진)
+  // 데이터 아끼기 중에는 카드를 그릴 때 사진을 받아 오지 않는다(사진을 직접 열 때만 받는다).
+  async function photoBlobFor(tripId, itemId, photo, { allowFetch = !state.dataSaver } = {}) {
+    const cached = await photoCache.get(tripId, photo.id);
+    if (cached && cached.blob) return cached.blob;
+    if (!allowFetch || state.offline || !navigator.onLine) return null;
+    try { return await fetchPhotoBlob(tripId, itemId, photo); } catch { return null; }
+  }
+
+  // 카드·모달의 썸네일을 비동기로 채운다 (사진이 없으면 📷 자리만 남는다)
+  async function hydratePhotoThumbs(root = document) {
+    const imgs = [...root.querySelectorAll('img[data-photo]:not([data-loaded="1"])')];
+    await Promise.all(imgs.map(async (img) => {
+      const tripId = img.dataset.trip;
+      const itemId = img.dataset.item;
+      if (!tripId || !itemId) return;
+      const photo = { id: img.dataset.photo, mime: img.dataset.mime || 'image/jpeg' };
+      const blob = await photoBlobFor(tripId, itemId, photo);
+      if (!blob || !img.isConnected) return;
+      const url = urlForBlob(photoCache.keyOf(tripId, photo.id), blob);
+      if (!url) return;
+      img.dataset.loaded = '1';
+      img.src = url;
+      const tile = img.closest('.itn-thumb') || img.closest('.photo-tile') || img.closest('.pv-thumb');
+      if (tile) tile.classList.add('is-ready');
+    }));
+  }
+
+  // ── 사진 미리 받기 ──────────────────────────────────────
+  // 온라인에서 여행을 열 때(data saver 가 아닐 때)와 ↻ 새로고침 때 사진을 폰에 저장해 둔다.
+  let photoPrefetchTimer = null;
+  let photoSignature = '';
+  const photoSigOf = (trip) => (trip?.itinerary || [])
+    .flatMap((item) => (item.photos || []).map((p) => `${item.id}:${p.id}`))
+    .sort()
+    .join('|');
+
+  function schedulePhotoPrefetch({ force = false } = {}) {
+    clearTimeout(photoPrefetchTimer);
+    if (!state.trip) return;
+    if (state.dataSaver && !force) return;
+    const sig = photoSigOf(state.trip);
+    if (!force && sig === photoSignature) return;
+    photoSignature = sig;
+    photoPrefetchTimer = setTimeout(() => { prefetchPhotos({ force }); }, 400);
+  }
+
+  async function prefetchPhotos({ force = false } = {}) {
+    const trip = state.trip;
+    if (!trip || state.offline || !navigator.onLine) return;
+    if (state.dataSaver && !force) return;
+    const todo = [];
+    for (const item of trip.itinerary || []) {
+      for (const photo of item.photos || []) {
+        const cached = await photoCache.get(trip.id, photo.id);
+        if (!cached || !cached.blob) todo.push({ item, photo });
+      }
+    }
+    if (!todo.length) return;
+    let i = 0;
+    const worker = async () => {
+      while (i < todo.length) {
+        const { item, photo } = todo[i++];
+        try { await fetchPhotoBlob(trip.id, item.id, photo); } catch { /* 다음 기회에 다시 */ }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(3, todo.length) }, worker));
+    hydratePhotoThumbs();
+  }
+
+  // 일정/여행을 지우면 폰에 저장해 둔 사진도 지운다.
+  async function removeItemPhotosFromCache(tripId, item) {
+    for (const photo of (item && item.photos) || []) {
+      await photoCache.remove(tripId, photo.id);
+      const key = photoCache.keyOf(tripId, photo.id);
+      const url = photoUrls.get(key);
+      if (url) {
+        try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+        photoUrls.delete(key);
+      }
+    }
+  }
+
+  // ── 사진 크게 보기(전체 화면) ───────────────────────────
+  const viewer = { open: false, itemId: null, index: 0, urls: [] };
+
+  async function openPhotoViewer(itemId, index = 0) {
+    const trip = state.trip;
+    if (!trip) return;
+    const item = (trip.itinerary || []).find((x) => x.id === itemId);
+    if (!item || !(item.photos || []).length) return;
+    viewer.open = true;
+    viewer.itemId = itemId;
+    viewer.index = Math.max(0, Math.min(index, item.photos.length - 1));
+    const el = $('#photoViewer');
+    if (!el) return;
+    el.hidden = false;
+    el.setAttribute('aria-hidden', 'false');
+    document.body.classList.add('is-viewing-photo');
+    await paintPhotoViewer();
+  }
+
+  function closePhotoViewer() {
+    viewer.open = false;
+    const el = $('#photoViewer');
+    if (el) {
+      el.hidden = true;
+      el.setAttribute('aria-hidden', 'true');
+    }
+    document.body.classList.remove('is-viewing-photo');
+    for (const url of viewer.urls) {
+      try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+    }
+    viewer.urls = [];
+  }
+
+  function stepPhoto(delta) {
+    const item = (state.trip?.itinerary || []).find((x) => x.id === viewer.itemId);
+    const n = (item && item.photos ? item.photos.length : 0);
+    if (!viewer.open || n < 2) return;
+    viewer.index = (viewer.index + delta + n) % n;
+    paintPhotoViewer();
+  }
+
+  async function paintPhotoViewer() {
+    const trip = state.trip;
+    const item = (trip?.itinerary || []).find((x) => x.id === viewer.itemId);
+    if (!item) { closePhotoViewer(); return; }
+    const photos = item.photos || [];
+    if (!photos.length) { closePhotoViewer(); return; }
+    viewer.index = Math.max(0, Math.min(viewer.index, photos.length - 1));
+    const photo = photos[viewer.index];
+    $('#pvTitle').textContent = `${item.place}${item.time ? ` · ${item.time}` : ''}`;
+    $('#pvCount').textContent = `${viewer.index + 1} / ${photos.length}`;
+    const stage = $('#pvStage');
+    const img = $('#pvImg');
+    const msg = $('#pvMsg');
+    stage.classList.add('is-loading');
+    stage.classList.remove('is-missing');
+    stage.classList.toggle('is-single', photos.length < 2);
+    msg.textContent = '사진 불러오는 중…';
+    img.removeAttribute('src');
+
+    // 아래쪽 사진 목록 — 지금 보는 사진을 표시
+    $('#pvThumbs').innerHTML = photos.map((p, i) => `
+      <button class="pv-thumb${i === viewer.index ? ' is-on' : ''}" type="button" data-act="photo-goto" data-id="${i}" aria-label="${i + 1}번째 사진">
+        <img data-photo="${p.id}" data-trip="${trip.id}" data-item="${item.id}" data-mime="${p.mime || 'image/jpeg'}" alt="" />
+      </button>`).join('');
+    hydratePhotoThumbs($('#pvThumbs'));
+
+    const blob = await photoBlobFor(trip.id, item.id, photos[viewer.index], { allowFetch: true });
+    if (!viewer.open || viewer.itemId !== item.id || photos[viewer.index].id !== photo.id) return;
+    stage.classList.remove('is-loading');
+    if (!blob) {
+      stage.classList.add('is-missing');
+      msg.textContent = !navigator.onLine
+        ? '이 사진은 아직 폰에 저장되지 않았어요. 인터넷이 연결되면 볼 수 있어요.'
+        : '사진을 불러오지 못했어요. 잠시 뒤 다시 열어 주세요.';
+      return;
+    }
+    msg.textContent = '';
+    let url;
+    try { url = URL.createObjectURL(blob); } catch { url = null; }
+    if (!url) { stage.classList.add('is-missing'); msg.textContent = '사진을 열지 못했어요.'; return; }
+    viewer.urls.push(url);
+    img.src = url;
+  }
+
+  // ── 사진 고르기 · 압축 · 업로드 ──────────────────────────
+  async function loadImageSource(file) {
+    if (typeof createImageBitmap === 'function') {
+      try { return await createImageBitmap(file); } catch { /* Safari 구버전 폴백 */ }
+    }
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
+      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('이미지를 열지 못했어요.')); };
+      img.src = url;
+    });
+  }
+
+  // 긴 변 1600px · JPEG 0.85 — 바우처 글씨와 QR 코드가 읽히면서 한 장에 수백 KB 정도
+  async function compressPhoto(file) {
+    if (!file || !/^image\//.test(file.type || '')) throw new Error('사진 파일이 아니에요.');
+    const src = await loadImageSource(file);
+    const sw = src.width || src.naturalWidth || 0;
+    const sh = src.height || src.naturalHeight || 0;
+    if (!sw || !sh) throw new Error('이미지를 열지 못했어요.');
+    const scale = Math.min(1, PHOTO_MAX_EDGE / Math.max(sw, sh));
+    const w = Math.max(1, Math.round(sw * scale));
+    const h = Math.max(1, Math.round(sh * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('사진을 줄이지 못했어요.');
+    ctx.fillStyle = '#ffffff'; // 투명 PNG → 흰 바탕(JPEG)
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(src, 0, 0, w, h);
+    if (src.close) src.close();
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', PHOTO_QUALITY));
+    if (!blob) throw new Error('사진을 줄이지 못했어요.');
+    if (blob.size > 4 * 1024 * 1024) throw new Error('사진이 너무 커요.');
+    return { blob, w, h };
+  }
+
+  async function uploadPhoto(tripId, itemId, add) {
+    const res = await fetch(`${API}/trips/${tripId}/itinerary/${itemId}/photos?w=${add.w || 0}&h=${add.h || 0}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'image/jpeg', ...pinHeaders() },
+      body: add.blob,
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      if (res.status === 401) handlePinInvalid();
+      const err = new Error((data && data.error) || '사진을 올리지 못했어요.');
+      err.status = res.status;
       throw err;
     }
     return data;
@@ -475,6 +873,9 @@
       clearOffline();
       if (state.dataSaver) paintOffline(); // 마지막 저장 시각을 새로 찍는다
     }
+    // 사진 썸네일을 채우고, 온라인이면 다음에 오프라인에서도 보이게 미리 받아 둔다
+    hydratePhotoThumbs($('#view'));
+    schedulePhotoPrefetch();
   }
 
   // ── 오프라인 표시 ─────────────────────────────────────────
@@ -981,6 +1382,17 @@
               </button>
             </div>
             ${it.memo ? `<div class="itn-memo">${esc(it.memo)}</div>` : ''}
+            ${(it.photos && it.photos.length) ? `
+            <button class="itn-photos" type="button" data-act="open-photos" data-id="${it.id}" aria-label="사진 ${it.photos.length}장 크게 보기">
+              <span class="itn-photo-btn">
+                <span class="itn-photo-emoji" aria-hidden="true">📷</span>
+                <span class="itn-photo-n">${it.photos.length}</span>
+              </span>
+              <span class="itn-photo-thumbs">
+                ${it.photos.slice(0, 3).map((p) => `<span class="itn-thumb"><img data-photo="${p.id}" data-trip="${t.id}" data-item="${it.id}" data-mime="${p.mime || 'image/jpeg'}" alt="" /></span>`).join('')}
+                ${it.photos.length > 3 ? `<span class="itn-thumb is-more">+${it.photos.length - 3}</span>` : ''}
+              </span>
+            </button>` : ''}
             <div class="itn-actions">
               <a class="mini-btn" href="${esc(mapHref(it))}" target="_blank" rel="noopener noreferrer">구글지도로 열기 ↗</a>
               <button class="mini-btn ghost" data-act="itn-to-expense" data-id="${it.id}">＋ 이 일정 지출 기록</button>
@@ -1022,6 +1434,7 @@
     }
     paintSync();
     renderTabs();
+    hydratePhotoThumbs($('#view'));
     if (y > 0) window.scrollTo({ top: y });
   }
 
@@ -1037,6 +1450,7 @@
 
   // ── 시트 공통 ────────────────────────────────────────────
   function openSheet(title, html) {
+    revokeSheetDraftUrls();
     $('#sheetTitle').textContent = title;
     $('#sheetBody').innerHTML = html;
     $('#sheetLayer').classList.add('is-open');
@@ -1054,6 +1468,15 @@
     syncNow();
   }
   const sheetBody = () => $('#sheetBody');
+
+  // 시트에서 고른 사진의 미리보기 URL — 다음 시트를 열 때 돌려준다.
+  let sheetDraftUrls = [];
+  function revokeSheetDraftUrls() {
+    for (const url of sheetDraftUrls) {
+      try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+    }
+    sheetDraftUrls = [];
+  }
 
   // ── 시트: 여행 전환 ──────────────────────────────────────
   async function openTripSheet() {
@@ -1708,6 +2131,8 @@
       onConfirm: async () => {
         await api(`/trips/${t.id}`, { method: 'DELETE' });
         cacheRemoveTrip(t.id); // 폰에 저장해 둔 이 여행도 바로 지운다
+        await photoCache.removeTrip(t.id); // 사진도 폰에서 지운다
+        releaseTripPhotoUrls(t.id);
         const list = (await api('/trips')).trips;
         state.trips = list;
         cacheSaveList(list);
@@ -2031,6 +2456,13 @@
         <textarea class="input" id="itMemo" maxlength="500" placeholder="예: 예약번호, 체크포인트, 아이들 간식 챙기기">${esc(draft.memo)}</textarea></div>
       <div class="field"><label>구글지도 링크 (선택)</label>
         <input class="input" id="itMap" value="${esc(draft.mapUrl)}" placeholder="붙여넣지 않으면 장소 이름으로 검색해요" /></div>
+      <div class="field">
+        <span class="field-label">사진 (선택) · 최대 ${MAX_PHOTOS}장</span>
+        <div class="photo-grid" id="itPhotoGrid"></div>
+        <input id="itPhotoInput" type="file" accept="image/*" multiple hidden />
+        <button class="photo-add" type="button" id="itPhotoAdd">📷 사진 추가</button>
+        <div class="note">예약 바우처·QR 코드·티켓 사진을 미리 올려 두면 <b>인터넷이 없어도</b> 일정 카드에서 바로 볼 수 있어요. 올릴 때 긴 변 1600px로 줄여 저장해요.</div>
+      </div>
       <div class="note" id="itHint"></div>
       <div class="actions">
         ${existing ? '<button class="btn danger" data-act="delete-itinerary">삭제</button>' : ''}
@@ -2048,7 +2480,88 @@
     hint();
     ['#itPlace', '#itRegion', '#itMap'].forEach((sel) => $(sel).addEventListener('input', hint));
 
-    $('#sheetBody [data-act="save-itinerary"]').addEventListener('click', async () => {
+    // ── 사진 고르기 ───────────────────────────────────────
+    //  · 이미 올려 둔 사진은 kept, 새로 고른 사진은 added 에 담고, 저장을 누를 때 서버에 반영한다.
+    //    (빼기만 하고 취소하면 서버 사진은 그대로 남는다)
+    const photoDraft = {
+      kept: existing ? (existing.photos || []).map((p) => ({ ...p })) : [],
+      removed: [],
+      added: [], // { blob, w, h, url }
+    };
+
+    const paintPhotos = () => {
+      const grid = $('#itPhotoGrid');
+      if (!grid) return;
+      const total = photoDraft.kept.length + photoDraft.added.length;
+      const tiles = [
+        ...photoDraft.kept.map((p) => `
+          <div class="photo-tile">
+            <img data-photo="${p.id}" data-trip="${t.id}" data-item="${existing ? existing.id : ''}" data-mime="${p.mime || 'image/jpeg'}" alt="" />
+            <button class="photo-x" type="button" data-act="remove-photo" data-id="${p.id}" aria-label="사진 빼기">×</button>
+          </div>`),
+        ...photoDraft.added.map((a, i) => `
+          <div class="photo-tile">
+            <img src="${a.url}" alt="" />
+            <button class="photo-x" type="button" data-act="remove-new-photo" data-id="${i}" aria-label="사진 빼기">×</button>
+          </div>`),
+      ];
+      grid.innerHTML = tiles.join('') || '<div class="photo-empty">사진을 아직 올리지 않았어요</div>';
+      const addBtn = $('#itPhotoAdd');
+      if (addBtn) {
+        addBtn.disabled = total >= MAX_PHOTOS;
+        addBtn.textContent = total >= MAX_PHOTOS
+          ? `사진은 ${MAX_PHOTOS}장까지예요`
+          : `📷 사진 추가 (${total}/${MAX_PHOTOS})`;
+      }
+      hydratePhotoThumbs(grid);
+    };
+    paintPhotos();
+
+    $('#itPhotoAdd').addEventListener('click', () => {
+      if (state.offline || !navigator.onLine) { toast('사진은 인터넷이 연결될 때 올릴 수 있어요.'); return; }
+      $('#itPhotoInput').click();
+    });
+
+    $('#itPhotoInput').addEventListener('change', async (e) => {
+      const files = [...(e.target.files || [])];
+      e.target.value = '';
+      const room = MAX_PHOTOS - (photoDraft.kept.length + photoDraft.added.length);
+      if (room <= 0) { toast(`사진은 일정마다 ${MAX_PHOTOS}장까지예요.`, true); return; }
+      const take = files.slice(0, room);
+      if (files.length > take.length) toast(`사진은 ${MAX_PHOTOS}장까지라 ${take.length}장만 담았어요.`);
+      let failed = 0;
+      for (const file of take) {
+        try {
+          const out = await compressPhoto(file);
+          const url = URL.createObjectURL(out.blob);
+          sheetDraftUrls.push(url);
+          photoDraft.added.push({ ...out, url });
+        } catch { failed += 1; }
+      }
+      paintPhotos();
+      if (failed) toast(`${failed}장은 열지 못했어요. JPG·PNG 사진으로 다시 골라 주세요.`, true);
+    });
+
+    $('#itPhotoGrid').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-act]');
+      if (!btn) return;
+      e.stopPropagation();
+      if (btn.dataset.act === 'remove-photo') {
+        const id = btn.dataset.id;
+        photoDraft.kept = photoDraft.kept.filter((p) => p.id !== id);
+        if (!photoDraft.removed.includes(id)) photoDraft.removed.push(id);
+        paintPhotos();
+      } else if (btn.dataset.act === 'remove-new-photo') {
+        const i = Number(btn.dataset.id);
+        const [gone] = photoDraft.added.splice(i, 1);
+        if (gone) { try { URL.revokeObjectURL(gone.url); } catch { /* ignore */ } }
+        paintPhotos();
+      }
+    });
+
+    const saveBtn = $('#sheetBody [data-act="save-itinerary"]');
+    saveBtn.addEventListener('click', async () => {
+      if (saveBtn.disabled) return;
       const place = $('#itPlace').value.trim();
       if (!place) { toast('장소를 적어 주세요.', true); $('#itPlace').focus(); return; }
       const body = {
@@ -2059,24 +2572,63 @@
         memo: $('#itMemo').value.trim(),
         mapUrl: $('#itMap').value.trim(),
       };
+      const label = saveBtn.textContent;
+      const withPhotos = photoDraft.added.length > 0 || photoDraft.removed.length > 0;
+      saveBtn.disabled = true;
+      saveBtn.textContent = withPhotos ? '저장하고 사진 올리는 중…' : '저장 중…';
       try {
-        const trip = existing
+        let trip = existing
           ? await api(`/trips/${t.id}/itinerary/${existing.id}`, { method: 'PATCH', body })
           : await api(`/trips/${t.id}/itinerary`, { method: 'POST', body });
+        const itemId = existing ? existing.id : trip.createdId;
+
+        // 뺀 사진 지우기
+        for (const pid of photoDraft.removed) {
+          trip = await api(`/trips/${t.id}/itinerary/${itemId}/photos/${pid}`, { method: 'DELETE' });
+          await photoCache.remove(t.id, pid);
+          const key = photoCache.keyOf(t.id, pid);
+          const url = photoUrls.get(key);
+          if (url) { try { URL.revokeObjectURL(url); } catch { /* ignore */ } photoUrls.delete(key); }
+        }
+
+        // 새 사진 올리기 — 한 장 실패해도 나머지는 올리고, 일정은 저장된 상태로 둔다
+        let failed = 0;
+        for (const add of photoDraft.added) {
+          try {
+            const data = await uploadPhoto(t.id, itemId, add);
+            await photoCache.put({
+              key: photoCache.keyOf(t.id, data.photo.id),
+              tripId: t.id,
+              itemId,
+              photoId: data.photo.id,
+              mime: data.photo.mime,
+              blob: add.blob,
+              savedAt: new Date().toISOString(),
+            });
+            trip = data;
+          } catch { failed += 1; }
+        }
+
         applyTrip(trip);
         closeSheet();
-        toast(existing ? '일정을 수정했어요' : '일정을 추가했어요 🗺️');
-      } catch (err) { toast(err.message, true); }
+        if (failed) toast(`일정은 저장했지만 사진 ${failed}장은 올리지 못했어요. 다시 올려 주세요.`, true);
+        else toast(existing ? '일정을 수정했어요' : '일정을 추가했어요 🗺️');
+      } catch (err) {
+        toast(err.message, true);
+        saveBtn.disabled = false;
+        saveBtn.textContent = label;
+      }
     });
 
     const delBtn = $('#sheetBody [data-act="delete-itinerary"]');
     if (delBtn) delBtn.addEventListener('click', () => {
       openConfirm({
         title: '일정을 삭제할까요?',
-        message: `‘${existing.place}’ 일정이 사라져요.`,
+        message: `‘${existing.place}’ 일정${(existing.photos || []).length ? `과 사진 ${existing.photos.length}장` : ''}이 사라져요.`,
         confirmLabel: '삭제',
         onConfirm: async () => {
           const trip = await api(`/trips/${t.id}/itinerary/${existing.id}`, { method: 'DELETE' });
+          await removeItemPhotosFromCache(t.id, existing);
           applyTrip(trip);
           closeSheet();
           toast('일정을 삭제했어요');
@@ -2269,6 +2821,8 @@
     try {
       applyTrip(await api(`/trips/${state.trip.id}`));
       toast('최신 상태로 불러왔어요');
+      // ↻ 는 데이터 아끼기 중에도 사진을 새로 받아 둔다
+      prefetchPhotos({ force: true });
     } catch (err) {
       toast(err.message, true);
     } finally {
@@ -2308,6 +2862,11 @@
         case 'delete-trip': confirmDeleteTrip(); break;
         case 'edit-expense': openExpenseSheet({ expenseId: id }); break;
         case 'edit-itinerary': openItinerarySheet({ itemId: id }); break;
+        case 'open-photos': openPhotoViewer(id, 0); break;
+        case 'close-photos': closePhotoViewer(); break;
+        case 'photo-prev': stepPhoto(-1); break;
+        case 'photo-next': stepPhoto(1); break;
+        case 'photo-goto': openPhotoViewer(viewer.itemId, Number(id) || 0); break;
         case 'itn-to-expense': {
           const it = state.trip.itinerary.find((x) => x.id === id);
           if (it) openExpenseSheet({ preset: { title: it.place, date: dayDate(state.trip, it.day), sourceItineraryId: it.id, memo: '' } });
@@ -2339,6 +2898,12 @@
     $('#btnRefresh').addEventListener('click', refreshNow);
 
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && state.sheetOpen) closeSheet(); });
+    document.addEventListener('keydown', (e) => {
+      if (!viewer.open) return;
+      if (e.key === 'Escape') { e.preventDefault(); closePhotoViewer(); }
+      else if (e.key === 'ArrowLeft') stepPhoto(-1);
+      else if (e.key === 'ArrowRight') stepPhoto(1);
+    });
   }
 
   // ── 시작 ─────────────────────────────────────────────────

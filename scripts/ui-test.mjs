@@ -67,6 +67,48 @@ async function shot(page, name) {
   return file;
 }
 
+// ── 테스트용 PNG 만들기 ───────────────────────────────────
+// 사람·장소와 무관한 단색 이미지. 사진 기능 확인에만 쓰고 실제 사진은 쓰지 않는다.
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+function makePng(width, height, [r, g, b]) {
+  const zlib = require('node:zlib');
+  const row = Buffer.alloc(width * 3 + 1);
+  for (let x = 0; x < width; x++) {
+    row[1 + x * 3] = r;
+    row[2 + x * 3] = g;
+    row[3 + x * 3] = b;
+  }
+  const raw = Buffer.concat(Array.from({ length: height }, () => row));
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const chunk = (type, data) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const body = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(body), 0);
+    return Buffer.concat([len, body, crc]);
+  };
+  return Buffer.concat([sig, chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
+}
+
 const api = async (p, opts) => {
   const r = await fetch(base + p, opts);
   return { status: r.status, data: await r.json().catch(() => null) };
@@ -766,6 +808,164 @@ async function run() {
   await page.click('#tabbar .tab[data-tab="plan"]');
   await page.waitForTimeout(300);
 
+  // ── 5-4. 일정 사진 — 📎 클립 표시 · 올리기 · 전체 화면 ──────
+  step('5-4. 일정 사진 — 📷 표시 · 올리기 · 전체 화면으로 보기');
+  const photoTrip = (await api(`/api/trips/${tripBefore.id}`)).data;
+  const photoItem = photoTrip.itinerary.find((i) => i.place === '사그라다 파밀리아');
+  assert.ok(photoItem, '사진을 붙일 일정이 있다');
+  const photoCard = page.locator('.itn', { hasText: '사그라다 파밀리아' }).first();
+
+  await photoCard.locator('[data-act="edit-itinerary"]').click();
+  await page.waitForSelector('#itPhotoInput', { state: 'attached' });
+  assert.match(await page.textContent('#itPhotoAdd'), /0\/5/);
+  // 큰 PNG 두 장을 고르면 브라우저가 긴 변 1600px JPEG 로 줄여 올린다
+  await page.setInputFiles('#itPhotoInput', [
+    { name: 'voucher-a.png', mimeType: 'image/png', buffer: makePng(2400, 1600, [120, 180, 235]) },
+    { name: 'voucher-b.png', mimeType: 'image/png', buffer: makePng(900, 1200, [246, 205, 140]) },
+  ]);
+  await page.waitForFunction(() => document.querySelectorAll('#itPhotoGrid .photo-tile').length === 2, null, { timeout: 20000 });
+  assert.match(await page.textContent('#itPhotoAdd'), /2\/5/, '2장 담김');
+  await shot(page, 'photo-01-picker.png');
+  await page.click('[data-act="save-itinerary"]');
+  await page.waitForFunction(() => !document.querySelector('#sheetLayer').classList.contains('is-open'), null, { timeout: 30000 });
+  await page.waitForTimeout(600);
+
+  const withPhotos = (await api(`/api/trips/${tripBefore.id}`)).data;
+  const savedItem = withPhotos.itinerary.find((i) => i.id === photoItem.id);
+  assert.equal(savedItem.photos.length, 2, '사진 2장이 서버에 저장');
+  assert.equal(savedItem.photos[0].w, 1600, '긴 변 1600px로 줄여 올린다');
+  assert.equal(savedItem.photos[0].h, 1067);
+  assert.ok(savedItem.photos.every((p) => p.bytes > 0 && p.bytes < 1024 * 1024), `사진 용량: ${savedItem.photos.map((p) => p.bytes).join(', ')}`);
+
+  // 카드에는 알약 상자 없이 📷 이모지 + 장수만 — 탭 아이콘과 같은 시스템 이모지
+  const photoEmoji = photoCard.locator('.itn-photo-emoji');
+  assert.equal(await photoEmoji.count(), 1, '📷 이모지');
+  assert.equal((await photoEmoji.textContent()).trim(), '📷');
+  assert.equal(await photoCard.locator('.itn-photo-n').textContent(), '2');
+  assert.equal(await photoCard.locator('.itn-photo-pill').count(), 0, '알약 모양 배경 상자는 쓰지 않는다');
+  const emojiLook = await photoEmoji.evaluate((el) => {
+    const s = getComputedStyle(el);
+    return { font: s.fontFamily, size: s.fontSize, bg: s.backgroundColor, border: s.borderStyle };
+  });
+  assert.match(emojiLook.font, /Apple Color Emoji/, `이모지 폰트: ${emojiLook.font}`);
+  assert.equal(emojiLook.size, '24px');
+  assert.equal(emojiLook.bg, 'rgba(0, 0, 0, 0)', '배경 상자 없음');
+  assert.equal(emojiLook.border, 'none');
+  await page.waitForFunction(() => [...document.querySelectorAll('.itn-photos img[data-photo]')].filter((i) => i.complete && i.naturalWidth > 0).length >= 2, null, { timeout: 20000 });
+  // 저장 토스트가 사라진 뒤 찍어야 카드·사진 화면이 깨끗하게 나온다
+  await page.waitForFunction(() => !document.querySelector('#toast').classList.contains('is-on'), null, { timeout: 6000 });
+  await photoCard.scrollIntoViewIfNeeded();
+  await page.waitForTimeout(300);
+  await shot(page, 'photo-02-card.png');
+  await photoCard.screenshot({ path: path.join(SHOT_DIR, 'photo-02b-card-closeup.png') });
+  console.log('   📸 photo-02b-card-closeup.png');
+
+  // 사진을 누르면 전체 화면 — 1/2, 다음 사진으로 넘기기
+  await photoCard.locator('.itn-photos').click();
+  await page.waitForSelector('#photoViewer:not([hidden])');
+  await page.waitForFunction(() => { const i = document.querySelector('#pvImg'); return i && i.complete && i.naturalWidth > 0; }, null, { timeout: 20000 });
+  assert.equal(await page.textContent('#pvCount'), '1 / 2');
+  await shot(page, 'photo-03-viewer.png');
+  await page.click('[data-act="photo-next"]');
+  await page.waitForTimeout(500);
+  assert.equal(await page.textContent('#pvCount'), '2 / 2');
+  await page.waitForFunction(() => { const i = document.querySelector('#pvImg'); return i && i.complete && i.naturalWidth > 0; });
+  await shot(page, 'photo-04-viewer-next.png');
+  await page.click('[data-act="close-photos"]');
+  await page.waitForFunction(() => document.querySelector('#photoViewer').hidden);
+
+  // ── 5-5. 사진 오프라인 ───────────────────────
+  step('5-5. 사진 오프라인 — 한 번 열어 두면 인터넷 없이도 보인다');
+  const phCtx = await browser.newContext({
+    viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true,
+    locale: 'ko-KR', timezoneId: 'Asia/Seoul',
+  });
+  const phPage = await phCtx.newPage();
+  phPage.setDefaultTimeout(20000);
+  phPage.on('pageerror', (e) => errors.push(`photo pageerror: ${e.message}`));
+  phPage.on('console', (m) => { if (m.type() === 'error') errors.push(`photo console: ${m.text()}`); });
+
+  const photoCacheCount = (p) => p.evaluate(async () => new Promise((resolve) => {
+    const req = indexedDB.open('triphelper-photos-v1', 1);
+    req.onsuccess = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('photos')) { resolve(0); return; }
+      const c = db.transaction('photos', 'readonly').objectStore('photos').count();
+      c.onsuccess = () => resolve(c.result);
+      c.onerror = () => resolve(0);
+    };
+    req.onerror = () => resolve(0);
+  }));
+
+  await phPage.goto(`${base}/t/${tripBefore.code}`, { waitUntil: 'networkidle' });
+  await phPage.waitForFunction(() => document.querySelector('#tripName').textContent.includes('스페인'));
+  await phPage.evaluate(async () => { await navigator.serviceWorker.register('/sw.js'); });
+  await phPage.reload({ waitUntil: 'networkidle' });
+  await phPage.waitForFunction(() => navigator.serviceWorker.controller !== null, null, { timeout: 20000 });
+  // 온라인에서 연 것만으로 사진이 폰(IndexedDB)에 미리 저장된다
+  let photoCachedOnline = 0;
+  for (let i = 0; i < 60; i++) {
+    photoCachedOnline = await photoCacheCount(phPage);
+    if (photoCachedOnline >= 2) break;
+    await phPage.waitForTimeout(250);
+  }
+  assert.ok(photoCachedOnline >= 2, `온라인에서 미리 받아 둔 사진: ${photoCachedOnline}장`);
+
+  await phCtx.setOffline(true);
+  await phPage.reload({ waitUntil: 'domcontentloaded' });
+  await phPage.waitForSelector('#tabbar');
+  await phPage.waitForFunction(() => {
+    const img = document.querySelector('.itn-photos img[data-photo]');
+    return img && img.complete && img.naturalWidth > 0;
+  }, null, { timeout: 20000 });
+  assert.match(await phPage.textContent('#offlineBar'), /오프라인 모드/);
+  assert.equal(await phPage.locator('.itn-photo-n').first().textContent(), '2');
+  await shot(phPage, 'photo-05-offline-card.png');
+  await phPage.locator('.itn-photos').first().click();
+  await phPage.waitForSelector('#photoViewer:not([hidden])');
+  await phPage.waitForFunction(() => { const i = document.querySelector('#pvImg'); return i && i.complete && i.naturalWidth > 0; }, null, { timeout: 20000 });
+  assert.equal(await phPage.textContent('#pvCount'), '1 / 2');
+  await shot(phPage, 'photo-06-offline-viewer.png');
+  await phPage.click('[data-act="close-photos"]');
+  await phCtx.close();
+
+  // 데이터 아끼기에서는 미리 받지 않고, ↻ 를 누를 때만 받아 둔다
+  const saverCtx = await browser.newContext({
+    viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true,
+    locale: 'ko-KR', timezoneId: 'Asia/Seoul',
+  });
+  await saverCtx.addInitScript(() => { try { localStorage.setItem('triphelper_data_saver_v1', '1'); } catch { /* ignore */ } });
+  const saverPage = await saverCtx.newPage();
+  saverPage.setDefaultTimeout(20000);
+  saverPage.on('pageerror', (e) => errors.push(`saver pageerror: ${e.message}`));
+  await saverPage.goto(`${base}/t/${tripBefore.code}`, { waitUntil: 'networkidle' });
+  await saverPage.waitForFunction(() => document.querySelector('#tripName').textContent.includes('스페인'));
+  await saverPage.waitForTimeout(1600);
+  assert.equal(await photoCacheCount(saverPage), 0, '데이터 아끼기 중에는 사진을 미리 받지 않는다');
+  await saverPage.click('#btnRefresh');
+  let cachedAfterRefresh = 0;
+  for (let i = 0; i < 60; i++) {
+    cachedAfterRefresh = await photoCacheCount(saverPage);
+    if (cachedAfterRefresh >= 2) break;
+    await saverPage.waitForTimeout(250);
+  }
+  assert.ok(cachedAfterRefresh >= 2, `↻ 를 누르면 사진을 받아 둔다 (받은 사진 ${cachedAfterRefresh}장)`);
+  await saverCtx.close();
+
+  // 사진 빼기 — 모달에서 빼고 저장하면 서버에서도 지운다
+  await photoCard.locator('[data-act="edit-itinerary"]').click();
+  await page.waitForSelector('#itPhotoGrid .photo-tile');
+  await page.waitForTimeout(600);
+  await page.click('#itPhotoGrid .photo-tile:first-child .photo-x');
+  await page.waitForTimeout(200);
+  assert.match(await page.textContent('#itPhotoAdd'), /1\/5/);
+  await page.click('[data-act="save-itinerary"]');
+  await page.waitForFunction(() => !document.querySelector('#sheetLayer').classList.contains('is-open'), null, { timeout: 20000 });
+  await page.waitForTimeout(500);
+  const afterRemove = (await api(`/api/trips/${tripBefore.id}`)).data.itinerary.find((i) => i.id === photoItem.id);
+  assert.equal(afterRemove.photos.length, 1, '뺀 사진은 서버에서도 지워진다');
+  assert.equal(await photoCard.locator('.itn-photo-n').textContent(), '1');
+
   // ── 6. 친구 5명 여행 ─────────────────────────
   step('6. 친구 5명 새 여행 → 5명 균등 + 3명 부분 분담 정산');
   await page.click('#btnTripSwitch');
@@ -919,7 +1119,7 @@ async function run() {
     return null;
   });
   assert.ok(precachedFonts, '폰트 프리캐시 없음 (오프라인 로드 불가)');
-  assert.equal(precachedFonts.cache, 'trip-helper-v18', `캐시 버전: ${precachedFonts.cache}`);
+  assert.equal(precachedFonts.cache, 'trip-helper-v19', `캐시 버전: ${precachedFonts.cache}`);
   console.log(`   프리캐시: ${precachedFonts.cache} → ${precachedFonts.paths.join(', ')}`);
   const viewport = await page.getAttribute('meta[name="viewport"]', 'content');
   assert.match(viewport, /viewport-fit=cover/);
