@@ -906,6 +906,85 @@ async function run() {
   await page.click('[data-act="close-photos"]');
   await page.waitForFunction(() => document.querySelector('#photoViewer').hidden);
 
+  // ── 5-4b. 사진 전체 화면 — 좌우로 밀어 넘기기 ──────────────
+  step('5-4b. 사진 전체 화면 — 좌우로 밀어 넘기기(스와이프)');
+  // 아이폰처럼 진짜 터치 이벤트를 보낸다 (마우스 드래그가 아니라 CDP 터치)
+  const cdp = await page.context().newCDPSession(page);
+  const swipeStage = async (dx, dy = 0, { steps = 12, gap = 10 } = {}) => {
+    const box = await page.locator('#pvStage').boundingBox();
+    const x0 = Math.round(box.x + box.width / 2 - dx / 2);
+    const y0 = Math.round(box.y + box.height / 2 - dy / 2);
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: x0, y: y0, id: 1 }] });
+    for (let i = 1; i <= steps; i++) {
+      await cdp.send('Input.dispatchTouchEvent', {
+        type: 'touchMove',
+        touchPoints: [{ x: Math.round(x0 + (dx * i) / steps), y: Math.round(y0 + (dy * i) / steps), id: 1 }],
+      });
+      await page.waitForTimeout(gap);
+    }
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  };
+  const pvCount = () => page.textContent('#pvCount');
+  const pvShift = () => page.evaluate(() => {
+    const m = getComputedStyle(document.querySelector('#pvImg')).transform.match(/matrix\(([^)]+)\)/);
+    return m ? Math.round(Number(m[1].split(',')[4])) : 0;
+  });
+
+  await openFromCard(photoCard.locator('.itn-photo-btn'));
+  assert.equal(await pvCount(), '1 / 2');
+
+  // 왼쪽으로 밀면 다음 사진
+  await swipeStage(-150);
+  await page.waitForFunction(() => document.querySelector('#pvCount').textContent === '2 / 2', null, { timeout: 5000 });
+  await page.waitForFunction(() => { const i = document.querySelector('#pvImg'); return i && i.complete && i.naturalWidth > 0; }, null, { timeout: 20000 });
+  await page.waitForTimeout(400);
+  assert.deepEqual(await shownSize(), { w: savedItem.photos[1].w, h: savedItem.photos[1].h }, '왼쪽으로 밀면 다음 사진');
+  assert.equal(await pvShift(), 0, '넘긴 뒤 사진은 화면 가운데로');
+  await shot(page, 'photo-05-swipe-next.png');
+
+  // 오른쪽으로 밀면 이전 사진
+  await swipeStage(150);
+  await page.waitForFunction(() => document.querySelector('#pvCount').textContent === '1 / 2', null, { timeout: 5000 });
+  await page.waitForFunction(() => { const i = document.querySelector('#pvImg'); return i && i.complete && i.naturalWidth > 0; }, null, { timeout: 20000 });
+  await page.waitForTimeout(400);
+  assert.deepEqual(await shownSize(), { w: savedItem.photos[0].w, h: savedItem.photos[0].h }, '오른쪽으로 밀면 이전 사진');
+  await shot(page, 'photo-06-swipe-prev.png');
+
+  // 살짝만 밀면 넘어가지 않고 제자리로 (문턱 45px)
+  await swipeStage(-22, 0, { gap: 16 });
+  await page.waitForTimeout(400);
+  assert.equal(await pvCount(), '1 / 2', '살짝 미는 것만으로는 넘어가지 않는다');
+  assert.equal(await pvShift(), 0, '모자라게 밀면 제자리로 돌아온다');
+
+  // 세로로 밀면 사진은 그대로 (사진 넘기기와 겹치지 않는다)
+  await swipeStage(0, -120);
+  await page.waitForTimeout(400);
+  assert.equal(await pvCount(), '1 / 2', '세로로 밀면 사진은 그대로');
+
+  // 미는 동안에는 사진이 손가락을 따라온다
+  const stageBox = await page.locator('#pvStage').boundingBox();
+  const swipeCx = Math.round(stageBox.x + stageBox.width / 2);
+  const swipeCy = Math.round(stageBox.y + stageBox.height / 2);
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: swipeCx, y: swipeCy, id: 1 }] });
+  for (let i = 1; i <= 4; i++) {
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: swipeCx - i * 10, y: swipeCy, id: 1 }] });
+    await page.waitForTimeout(40);
+  }
+  const followShift = await pvShift();
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  assert.ok(followShift <= -20 && followShift >= -45, `미는 동안 사진이 손가락을 따라온다: ${followShift}px`);
+  await page.waitForTimeout(400);
+  assert.equal(await pvCount(), '1 / 2', '40px만 밀었다 놓으면 그대로');
+  assert.equal(await pvShift(), 0, '놓으면 제자리로');
+
+  // ‹ › 버튼은 스와이프 손잡이를 붙잡지 않는다 (버튼 클릭 그대로)
+  await page.click('[data-act="photo-next"]');
+  await page.waitForFunction(() => document.querySelector('#pvCount').textContent === '2 / 2', null, { timeout: 5000 });
+  await page.click('[data-act="photo-prev"]');
+  await page.waitForFunction(() => document.querySelector('#pvCount').textContent === '1 / 2', null, { timeout: 5000 });
+  await page.click('[data-act="close-photos"]');
+  await page.waitForFunction(() => document.querySelector('#photoViewer').hidden);
+
   // ── 5-5. 사진 오프라인 ───────────────────────
   step('5-5. 사진 오프라인 — 한 번 열어 두면 인터넷 없이도 보인다');
   const phCtx = await browser.newContext({
@@ -1151,7 +1230,7 @@ async function run() {
     return null;
   });
   assert.ok(precachedFonts, '폰트 프리캐시 없음 (오프라인 로드 불가)');
-  assert.equal(precachedFonts.cache, 'trip-helper-v20', `캐시 버전: ${precachedFonts.cache}`);
+  assert.equal(precachedFonts.cache, 'trip-helper-v21', `캐시 버전: ${precachedFonts.cache}`);
   console.log(`   프리캐시: ${precachedFonts.cache} → ${precachedFonts.paths.join(', ')}`);
   const viewport = await page.getAttribute('meta[name="viewport"]', 'content');
   assert.match(viewport, /viewport-fit=cover/);

@@ -556,6 +556,12 @@
 
   function closePhotoViewer() {
     viewer.open = false;
+    clearTimeout(swipe.timer);
+    swipe.timer = null;
+    swipe.id = null;
+    swipe.axis = null;
+    swipe.locked = false;
+    resetPvImg();
     const el = $('#photoViewer');
     if (el) {
       el.hidden = true;
@@ -574,6 +580,110 @@
     if (!viewer.open || n < 2) return;
     viewer.index = (viewer.index + delta + n) % n;
     paintPhotoViewer();
+  }
+
+  // ── 사진 좌우로 넘기기(손가락 스와이프) ────────────────────
+  // 전체 화면 사진을 좌우로 밀면 이전·다음 사진으로 넘어간다.
+  //  · 손가락을 따라 사진이 살짝 따라와 바로 반응하는 느낌을 준다.
+  //  · 45px 넘게 밀거나 짧게 튕기면(0.35px/ms) 넘기고, 모자라면 제자리로 돌아간다.
+  //  · 세로로 움직이면 사진은 그대로 두고 손을 뗀다(화면 스크롤과 겹치지 않게).
+  //  · touch-action: pan-y 라서 iOS 사파리가 가로 밀기를 가로채지 않는다(styles.css).
+  const SWIPE_MIN_PX = 45;
+  const SWIPE_FLICK = 0.35;
+  const swipe = { id: null, x0: 0, y0: 0, dx: 0, t0: 0, axis: null, locked: false, timer: null };
+
+  function viewerPhotoCount() {
+    const item = (state.trip?.itinerary || []).find((x) => x.id === viewer.itemId);
+    return item && item.photos ? item.photos.length : 0;
+  }
+
+  // 사진을 제자리로 — 애니메이션 중이면 부드럽게, 아니면 즉시
+  function resetPvImg({ animate = false } = {}) {
+    const img = $('#pvImg');
+    if (!img) return;
+    img.style.transition = animate ? 'transform 0.18s ease-out' : 'none';
+    img.style.transform = 'translateX(0)';
+  }
+
+  function bindPhotoSwipe() {
+    const stage = $('#pvStage');
+    if (!stage) return;
+
+    stage.addEventListener('pointerdown', (e) => {
+      if (!viewer.open || viewerPhotoCount() < 2 || swipe.locked) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      // ‹ › 버튼은 평소처럼 누를 수 있게 두고, 사진 위에서 시작한 손길만 받는다
+      if (e.target.closest('button')) return;
+      swipe.id = e.pointerId;
+      swipe.x0 = e.clientX;
+      swipe.y0 = e.clientY;
+      swipe.dx = 0;
+      swipe.t0 = performance.now();
+      swipe.axis = null;
+    });
+
+    stage.addEventListener('pointermove', (e) => {
+      if (swipe.id !== e.pointerId) return;
+      const dx = e.clientX - swipe.x0;
+      const dy = e.clientY - swipe.y0;
+      if (!swipe.axis) {
+        if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+        swipe.axis = Math.abs(dx) > Math.abs(dy) * 1.2 ? 'x' : 'y';
+        if (swipe.axis === 'x') {
+          try { stage.setPointerCapture(e.pointerId); } catch { /* 구형 브라우저 */ }
+          const img = $('#pvImg');
+          if (img) img.style.transition = 'none';
+        }
+      }
+      if (swipe.axis !== 'x') return;
+      swipe.dx = dx;
+      const img = $('#pvImg');
+      if (img) img.style.transform = `translateX(${Math.round(dx * 0.9)}px)`;
+    });
+
+    const endSwipe = (e, cancelled) => {
+      if (swipe.id !== e.pointerId) return;
+      const { dx, axis, t0 } = swipe;
+      swipe.id = null;
+      swipe.axis = null;
+      swipe.dx = 0;
+      try { stage.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+      if (axis !== 'x') return;
+
+      const img = $('#pvImg');
+      const dt = Math.max(1, performance.now() - t0);
+      const passed = !cancelled
+        && (Math.abs(dx) > SWIPE_MIN_PX || (Math.abs(dx) > 16 && Math.abs(dx) / dt > SWIPE_FLICK));
+      if (!passed) { resetPvImg({ animate: true }); return; }
+
+      // 넘길 때: 보던 사진을 민 방향으로 흘려 보낸 뒤 새 사진을 반대쪽에서 들여온다
+      const dir = dx < 0 ? 1 : -1;
+      const w = stage.clientWidth || window.innerWidth;
+      swipe.locked = true;
+      if (img) {
+        img.style.transition = 'transform 0.15s ease-out';
+        img.style.transform = `translateX(${-dir * w}px)`;
+      }
+      clearTimeout(swipe.timer);
+      swipe.timer = setTimeout(() => {
+        stepPhoto(dir);
+        if (img) {
+          img.style.transition = 'none';
+          img.style.transform = `translateX(${dir * Math.round(w * 0.35)}px)`;
+          void img.offsetWidth; // 위치를 먼저 반영해야 다음 전환이 움직인다
+          img.style.transition = 'transform 0.2s ease-out';
+          img.style.transform = 'translateX(0)';
+        }
+        swipe.locked = false;
+      }, 150);
+    };
+
+    stage.addEventListener('pointerup', (e) => endSwipe(e, false));
+    stage.addEventListener('pointercancel', (e) => endSwipe(e, true));
+    // 세로로 밀다가 브라우저에 제스처를 넘겨도 사진은 제자리로
+    stage.addEventListener('lostpointercapture', () => {
+      if (swipe.id === null && !swipe.locked) resetPvImg({ animate: true });
+    });
   }
 
   // 아래쪽 사진 목록에서 바로 고르기 — 이미 열려 있으니 index만 옮기고 다시 그린다
@@ -2906,6 +3016,7 @@
 
     $('#btnTripSwitch').addEventListener('click', openTripSheet);
     $('#btnRefresh').addEventListener('click', refreshNow);
+    bindPhotoSwipe();
 
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && state.sheetOpen) closeSheet(); });
     document.addEventListener('keydown', (e) => {
