@@ -323,10 +323,14 @@ test('9. 예전 전역 pin.json — 가장 먼저 만든 여행 하나에만 옮
     // 그 여행에 비밀번호를 정하면 → 예전 토큰으로는 열 수 없다
     const setupNew = await fetch(`${mbase}/api/trips/NEW123/pin/setup`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-Trip-Pin-Token': legacy },
       body: JSON.stringify({ pin: '5514' }),
     });
     assert.equal(setupNew.status, 200);
+    const newToken = (await setupNew.json()).token;
+    // 예전 토큰으로 열려 있던 첫 여행도 새 토큰에 함께 담겨 다시 묻지 않는다
+    assert.equal((await req('/api/trips/OLD123', { token: newToken })).status, 200, '새 토큰에도 첫 여행이 남아 있다');
+    assert.equal((await req('/api/trips/NEW123', { token: newToken })).status, 200, '방금 정한 여행도 열린다');
     assert.equal((await req('/api/trips/NEW123', { token: legacy })).status, 401, '예전 토큰으로 다른 잠긴 여행은 못 연다');
     assert.equal((await req('/api/trips/trp_new000001', { token: legacy })).status, 401, 'id 로도 못 연다');
     assert.equal((await req('/api/trips/NEW123', { cookie: `trip_pin=${legacy}` })).status, 401);

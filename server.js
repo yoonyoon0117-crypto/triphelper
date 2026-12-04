@@ -120,7 +120,7 @@ function createApp(store, options = {}) {
         return res.status(401).json({ error: '비밀번호가 맞지 않아요.', code: 'PIN_WRONG' });
       }
       auth.noteSuccess(key);
-      const token = auth.issueFor(req, trip);
+      const token = auth.issueFor(req, trip, store.snapshot().trips);
       res.set('Set-Cookie', pinCookie(token, req));
       return ok(res, { ok: true, locked: true, unlocked: true, token, expiresInDays: Math.round(auth.tokenTtlMs / 86400000) });
     } catch (err) {
@@ -146,7 +146,7 @@ function createApp(store, options = {}) {
         stamp(t); // 다른 기기도 바뀐 잠금 상태를 받아 보게
         return t;
       });
-      const token = auth.issueFor(req, trip);
+      const token = auth.issueFor(req, trip, store.snapshot().trips);
       res.set('Set-Cookie', pinCookie(token, req));
       return ok(res, { ok: true, locked: true, unlocked: true, token, expiresInDays: Math.round(auth.tokenTtlMs / 86400000) });
     } catch (err) {
@@ -183,7 +183,7 @@ function createApp(store, options = {}) {
         stamp(t);
         return t;
       });
-      const token = auth.issueFor(req, trip);
+      const token = auth.issueFor(req, trip, store.snapshot().trips);
       res.set('Set-Cookie', pinCookie(token, req));
       return ok(res, { ok: true, locked: true, unlocked: true, token, expiresInDays: Math.round(auth.tokenTtlMs / 86400000) });
     } catch (err) {
@@ -265,7 +265,7 @@ function createApp(store, options = {}) {
       // 만든 사람은 바로 그 여행을 연 상태로 들어간다 (비밀번호를 정했다면 다시 묻지 않음)
       let token = null;
       if (trip.pinHash) {
-        token = auth.issueFor(req, trip);
+        token = auth.issueFor(req, trip, store.snapshot().trips);
         res.set('Set-Cookie', pinCookie(token, req));
       }
       ok(res, { ...toClient(trip), unlocked: true, token }, 201);
