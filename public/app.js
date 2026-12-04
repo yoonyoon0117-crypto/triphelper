@@ -40,7 +40,7 @@
     sheetOpen: false,
     syncing: false,
     lastSync: null,
-    pinLocked: false,
+    tripLocked: false,
     offline: false,
     offlineSavedAt: null,
     dataSaver: false,
@@ -203,6 +203,7 @@
     endDate: t.endDate,
     localCurrency: t.localCurrency,
     exchangeRate: t.exchangeRate,
+    locked: Boolean(t.locked),
     participantCount: (t.participants || []).length,
     participantNames: (t.participants || []).map((p) => p.name),
     version: t.version,
@@ -275,9 +276,10 @@
     let data = null;
     try { data = await res.json(); } catch { /* empty */ }
     if (!res.ok) {
-      // 토큰이 만료됐거나 PIN 이 바뀌면 → 잠금 화면을 다시 띄우고 폰에 저장한 내용도 지운다
+      // 그 여행의 비밀번호가 필요하거나 토큰이 무효(비밀번호 변경·만료)면 → 그 여행의 잠금 화면을 띄운다
       if (res.status === 401 && data && (data.code === 'PIN_REQUIRED' || data.code === 'PIN_WRONG')) {
-        handlePinInvalid('비밀번호를 다시 한 번 입력해 주세요.');
+        const fromPath = (String(path).match(/^\/trips\/([^/?]+)/) || [])[1];
+        handlePinInvalid((data && data.tripId) || fromPath || '', data && data.trip);
       }
       const err = new Error((data && data.error) || '요청을 처리하지 못했어요.');
       err.status = res.status;
@@ -287,15 +289,28 @@
     return data;
   }
 
-  // PIN 이 바뀌었거나 토큰이 만료됨 — 기기에 저장해 둔 여행·사진도 함께 지우고 잠금 화면을 띄운다.
-  function handlePinInvalid(message) {
-    setPinToken(null);
-    cacheClear();
-    photoSignature = '';
-    try { photoCache.clear(); } catch { /* ignore */ }
-    releasePhotoUrls();
-    closePhotoViewer();
-    if (!lock.open) openLock(message || '비밀번호를 다시 한 번 입력해 주세요.');
+  // 그 여행의 비밀번호가 바뀌었거나 토큰이 만료됨 — 기기에 저장해 둔 그 여행만 지우고
+  // 그 여행의 잠금 화면을 띄운다. 다른 여행의 열림 상태·저장 내용은 그대로 둔다.
+  function handlePinInvalid(ref, tripMeta) {
+    const key = String(ref || '');
+    const known = (state.trips || []).find((t) => t.id === key || t.code === key);
+    const current = state.trip && (state.trip.id === key || state.trip.code === key) ? state.trip : null;
+    const target = (tripMeta && tripMeta.id ? tripMeta : null) || known || (current ? summaryOfTrip(current) : null);
+    if (target) {
+      cacheRemoveTrip(target.id);
+      try { photoCache.removeTrip(target.id); } catch { /* ignore */ }
+      releaseTripPhotoUrls(target.id);
+      state.trips = (state.trips || []).filter((t) => t.id !== target.id);
+    }
+    if (!target || (state.trip && state.trip.id === target.id)) {
+      state.trip = null;
+      state.version = 0;
+      closePhotoViewer();
+      renderTripList();
+    }
+    if (target) {
+      openLock({ id: target.id, code: target.code, name: target.name || target.title || '이 여행' }, '비밀번호를 다시 한 번 입력해 주세요.');
+    }
   }
 
   // ── 일정 사진: 폰 저장소(IndexedDB) ─────────────────────
@@ -436,7 +451,7 @@
   async function fetchPhotoBlob(tripId, itemId, photo) {
     const res = await fetch(`${API}/trips/${tripId}/itinerary/${itemId}/photos/${photo.id}`, { headers: pinHeaders() });
     if (!res.ok) {
-      if (res.status === 401) handlePinInvalid();
+      if (res.status === 401) handlePinInvalid(tripId);
       throw new Error('사진을 불러오지 못했어요.');
     }
     const blob = await res.blob();
@@ -786,7 +801,7 @@
     });
     const data = await res.json().catch(() => null);
     if (!res.ok) {
-      if (res.status === 401) handlePinInvalid();
+      if (res.status === 401) handlePinInvalid(tripId);
       const err = new Error((data && data.error) || '사진을 올리지 못했어요.');
       err.status = res.status;
       throw err;
@@ -794,8 +809,8 @@
     return data;
   }
 
-  // ── 4자리 입장 비밀번호 잠금 화면 ──────────────────────
-  const lock = { open: false, digits: '', busy: false };
+  // ── 4자리 입장 비밀번호 잠금 화면 (여행마다 따로) ────────
+  const lock = { open: false, digits: '', busy: false, trip: null };
 
   function paintLockDots() {
     $$('#lockDots .lock-dot').forEach((el, i) => el.classList.toggle('is-on', i < lock.digits.length));
@@ -806,9 +821,16 @@
     el.textContent = text || '';
     el.classList.toggle('is-err', Boolean(isErr));
   }
-  function openLock(message) {
+  function openLock(trip, message) {
     lock.open = true;
     lock.digits = '';
+    lock.trip = trip ? { id: trip.id, code: trip.code, name: trip.name || '이 여행' } : null;
+    const title = $('#lockTitle');
+    if (title) title.textContent = lock.trip ? lock.trip.name : 'Trip helper✈️';
+    const sub = $('#lockSub');
+    if (sub) sub.textContent = lock.trip ? '이 여행의 입장 비밀번호 4자리를 입력해 주세요' : '입장 비밀번호 4자리를 입력해 주세요';
+    const sw = $('#lockSwitch');
+    if (sw) sw.hidden = !lock.trip;
     setLockMsg(message || '');
     paintLockDots();
     const el = $('#lockScreen');
@@ -821,6 +843,7 @@
   function closeLock() {
     lock.open = false;
     lock.digits = '';
+    lock.trip = null;
     const el = $('#lockScreen');
     if (el) {
       el.classList.remove('is-open');
@@ -838,11 +861,12 @@
   }
 
   async function submitPin() {
-    if (lock.busy || lock.digits.length !== 4) return;
+    if (lock.busy || lock.digits.length !== 4 || !lock.trip) return;
     lock.busy = true;
     setLockMsg('');
+    const target = lock.trip;
     try {
-      const res = await fetch(`${API}/pin/verify`, {
+      const res = await fetch(`${API}/trips/${encodeURIComponent(target.id)}/pin/verify`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...pinHeaders() },
         body: JSON.stringify({ pin: lock.digits }),
@@ -856,9 +880,8 @@
         return;
       }
       setPinToken(data && data.token);
-      state.pinLocked = true;
       closeLock();
-      await startApp();
+      await openTripRef(target.id);
     } catch {
       setLockMsg('연결이 잠시 불안해요. 다시 시도해 주세요.', true);
       shakeLock();
@@ -890,6 +913,11 @@
       const btn = e.target.closest('[data-key]');
       if (btn) pressLockKey(btn.dataset.key);
     });
+    const sw = $('#lockSwitch');
+    if (sw) sw.addEventListener('click', () => {
+      closeLock();
+      refreshTripList().then(() => renderTripList());
+    });
     document.addEventListener('keydown', (e) => {
       if (!lock.open) return;
       if (/^\d$/.test(e.key)) pressLockKey(e.key);
@@ -898,12 +926,54 @@
     });
   }
 
-  async function fetchPinStatus() {
+  // 서버 목록(이 기기에서 열 수 있는 여행만 온다)을 새로 받아 둔다
+  async function refreshTripList() {
     try {
-      const res = await fetch(`${API}/pin/status`, { headers: pinHeaders() });
-      if (!res.ok) return null;
-      return await res.json();
-    } catch { return undefined; } // 네트워크 자체가 끊김(오프라인) — 잠금 여부를 알 수 없음
+      const { trips } = await api('/trips');
+      state.trips = trips;
+      cacheSaveList(trips);
+      return trips;
+    } catch {
+      return state.trips;
+    }
+  }
+
+  // 여행 하나를 열기 — 잠겨 있으면(401) 그 여행의 비밀번호 화면을 띄운다
+  async function openTripRef(ref) {
+    const value = String(ref || '');
+    if (!value) { renderTripList(); return false; }
+    try {
+      const trip = await api(`/trips/${encodeURIComponent(value)}`);
+      state.trip = null; // 다른 여행이면 탭·스크롤 초기화
+      applyTrip(trip);
+      await refreshTripList();
+      return true;
+    } catch (err) {
+      if (err.status === 401) {
+        // api() 가 이미 그 여행의 잠금 화면을 띄웠으면 그대로 둔다
+        if (!lock.open) {
+          const meta = (err.data && err.data.trip) || null;
+          renderTripList();
+          if (meta) openLock(meta, '입장 비밀번호 4자리를 입력해 주세요.');
+        }
+        return false;
+      }
+      if (err.status === 404) {
+        toast('여행을 찾지 못했어요. 초대 코드를 확인해 주세요.', true);
+        if (!state.trip) renderTripList();
+        return false;
+      }
+      if (err.offline) {
+        const cached = cacheRead();
+        const hit = cached && (cached.tripsById || {})[value];
+        const summary = cached && (cached.trips || []).find((t) => t.code === value.toUpperCase() || t.id === value);
+        if (hit && summary) { openFromCache(cached, summary.code); return true; }
+        showOfflineNotice();
+        return false;
+      }
+      toast(err.message, true);
+      return false;
+    }
   }
 
   // ── 정산 계산(미리보기용 — 서버와 같은 규칙) ──────────────
@@ -961,6 +1031,7 @@
     const sameTrip = state.trip && state.trip.id === trip.id;
     state.trip = trip;
     state.version = trip.version;
+    state.tripLocked = Boolean(trip.locked);
     // 저장해 둔 내용으로 그렸다면 ‘마지막’은 지금이 아니라 그 저장 시각이다
     state.lastSync = fromCache
       ? new Date((cacheRead() && cacheRead().savedAt) || Date.now())
@@ -1533,10 +1604,54 @@
     return title + addBtn + quiet + upcoming.map(blockHtml).join('') + toggle;
   }
 
+  // 여행 목록 — 이 기기에서 열 수 있는 여행만 서버가 준다(아직 비밀번호가 없는 여행 포함).
+  // 아무것도 없으면 초대 코드로 들어오거나 새 여행을 만들도록 안내한다.
+  function renderTripList() {
+    state.trip = null;
+    state.version = 0;
+    state.tripLocked = false;
+    const trips = state.trips || [];
+    const nameEl = $('#tripName');
+    const metaEl = $('#tripMeta');
+    if (nameEl) nameEl.textContent = trips.length ? '여행 목록' : '여행을 시작해 볼까요?';
+    if (metaEl) metaEl.textContent = trips.length ? `${trips.length}개 여행` : '초대 코드 또는 새 여행으로 시작';
+
+    if (!trips.length) {
+      $('#view').innerHTML = `<section class="card empty welcome">
+        <div class="emo">✈️</div>
+        <div class="t">우리끼리 쓰는 여행 보드</div>
+        <div class="s">초대 받은 여행은 <b>6자리 초대 코드</b>와 <b>4자리 비밀번호</b>로 열 수 있어요.<br>새 여행은 4자리 비밀번호를 정해 만들면 만든 사람만 목록에서 볼 수 있어요.</div>
+        <div class="welcome-actions">
+          <button class="btn primary" data-act="join-trip">초대 코드로 여행 열기</button>
+          <button class="btn soft" data-act="new-trip">＋ 새 여행 만들기</button>
+        </div>
+      </section>`;
+      renderTabs();
+      return;
+    }
+
+    const rows = trips.map((t) => `
+      <button class="list-row" data-act="open-trip" data-id="${t.id}">
+        <div class="body">
+          <div class="t">${esc(t.name)}${t.locked ? ' <span class="lock-tag" aria-label="비밀번호 있음">🔒</span>' : ''}</div>
+          <div class="s">${t.subtitle ? `${esc(t.subtitle)} · ` : ''}${md(t.startDate)} – ${md(t.endDate)} · ${t.kind === 'people' ? `${t.peopleCount}명` : `${t.participantCount}팀`} · 지출 ${t.expenseCount}건</div>
+        </div>
+        <span class="end">›</span>
+      </button>`).join('');
+    $('#view').innerHTML = `
+      <div class="section-title"><h3>내 여행</h3><span class="hint">${trips.length}개</span></div>
+      <section class="card list">${rows}</section>
+      <div class="list-actions">
+        <button class="btn primary" data-act="new-trip">＋ 새 여행 만들기</button>
+        <button class="btn soft" data-act="join-trip">초대 코드로 열기</button>
+      </div>
+      <div class="note">🔒 여행은 이 기기에서 한 번 열면 다음부터 목록에 보여요. 다른 사람은 초대 코드와 비밀번호로 열 수 있어요.</div>`;
+    renderTabs();
+  }
+
   function renderView() {
     if (!state.trip) {
-      $('#view').innerHTML = `<section class="card empty"><div class="emo">✈️</div><div class="t">여행을 준비해 볼까요?</div><div class="s">첫 여행을 만들면 링크 하나로 함께 쓸 수 있어요.</div><div style="margin-top:14px"><button class="btn primary" data-act="new-trip">여행 만들기</button></div></section>`;
-      renderTabs();
+      renderTripList();
       return;
     }
     const y = window.scrollY;
@@ -1558,13 +1673,7 @@
   }
 
   function resetToEmpty() {
-    state.trip = null;
-    state.version = 0;
-    localStorage.removeItem(LS_LAST);
-    $('#tripName').textContent = '여행이 없어요';
-    $('#tripMeta').textContent = '새 여행을 만들어 시작해 보세요';
-    renderView();
-    renderTabs();
+    renderTripList();
   }
 
   // ── 시트 공통 ────────────────────────────────────────────
@@ -1601,23 +1710,52 @@
   async function openTripSheet() {
     let trips = state.trips;
     try {
-      trips = (await api('/trips')).trips;
-      state.trips = trips;
-      cacheSaveList(trips);
+      trips = await refreshTripList();
     } catch { /* 목록 실패해도 현재 여행으로 */ }
-    const rows = trips.map((t) => `
+    const list = trips || [];
+    const rows = list.map((t) => `
       <button class="list-row ${state.trip && t.id === state.trip.id ? 'is-on' : ''}" data-act="switch-trip" data-id="${t.id}">
         <div class="body">
-          <div class="t">${esc(t.name)}</div>
+          <div class="t">${esc(t.name)}${t.locked ? ' 🔒' : ''}</div>
           <div class="s">${t.subtitle ? `${esc(t.subtitle)} · ` : ''}${md(t.startDate)} – ${md(t.endDate)} · ${t.kind === 'people' ? `${t.peopleCount}명` : `${t.participantCount}팀`} · 지출 ${t.expenseCount}건</div>
         </div>
         ${state.trip && t.id === state.trip.id ? '<span class="end"><svg viewBox="0 0 24 24" style="width:20px;height:20px;color:#1a79b8"><path d="m5 13 4 4L19 7"/></svg></span>' : '<span class="end">›</span>'}
       </button>`).join('');
     openSheet('여행 선택', `
-      <section class="card list">${rows || '<div class="empty"><div class="s">아직 여행이 없어요.</div></div>'}</section>
-      <button class="btn primary" data-act="new-trip">＋ 새 여행 만들기</button>
-      <div class="note">📱 아이폰은 사파리에서 이 페이지를 열고 <b>공유 → 홈 화면에 추가</b>를 누르면 앱처럼 쓸 수 있어요.</div>
+      <section class="card list">${rows || '<div class="empty"><div class="s">아직 열 수 있는 여행이 없어요.</div></div>'}</section>
+      <div class="sheet-actions">
+        <button class="btn primary" data-act="new-trip">＋ 새 여행 만들기</button>
+        <button class="btn soft" data-act="join-trip">초대 코드로 열기</button>
+      </div>
+      <div class="note">🔒 잠근 여행은 이 기기에서 한 번 열면 다음부터 목록에 보여요. 다른 기기에서는 초대 코드와 비밀번호로 열어요.</div>
     `);
+  }
+
+  // ── 시트: 초대 코드로 여행 열기 ────────────────────────────
+  function openJoinSheet() {
+    openSheet('초대 코드로 여행 열기', `
+      <div class="field"><label for="joinCode">초대 코드 6자리</label>
+        <input class="input join-code" id="joinCode" maxlength="6" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="예: ABC234" aria-label="초대 코드 6자리" /></div>
+      <div class="note">여행을 만든 사람에게 받은 링크(<b>/t/코드</b>)에 있는 6자리를 넣어 주세요. 그 여행에 비밀번호가 있으면 이어서 4자리를 묻습니다.</div>
+      <div class="actions"><button class="btn primary" data-act="join-go">여행 열기</button></div>
+    `);
+    const input = $('#joinCode');
+    if (input) {
+      setTimeout(() => input.focus(), 80);
+      input.addEventListener('input', () => {
+        const clean = input.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+        if (clean !== input.value) input.value = clean;
+      });
+      input.addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#sheetBody [data-act="join-go"]')?.click(); });
+    }
+    const go = $('#sheetBody [data-act="join-go"]');
+    if (go) go.addEventListener('click', async () => {
+      const code = (($('#joinCode') && $('#joinCode').value) || '').trim().toUpperCase();
+      if (!/^[A-Z0-9]{6}$/.test(code)) { toast('초대 코드 6자리를 넣어 주세요.', true); if (input) input.focus(); return; }
+      go.disabled = true;
+      closeSheet();
+      await openTripRef(code);
+    });
   }
 
   // ── 시트: 새 여행 ────────────────────────────────────────
@@ -1627,6 +1765,9 @@
     openSheet('새 여행', `
       <div class="field"><label>여행 이름</label>
         <input class="input" id="ntName" placeholder="예: 🇯🇵 오사카 3박 4일" maxlength="60" /></div>
+      <div class="field"><label for="ntPin">4자리 입장 비밀번호</label>
+        <input class="input pin-input pin-visible" id="ntPin" inputmode="numeric" maxlength="4" pattern="\\d{4}" autocomplete="off" placeholder="예: 1234" aria-label="4자리 입장 비밀번호" aria-describedby="ntPinHelp" />
+        <div class="note" id="ntPinHelp">이 여행을 열 때 묻는 4자리예요. 입력한 숫자가 그대로 보이니 기억해 두세요. 만든 뒤 설정에서 바꿀 수 있어요.</div></div>
       <div class="field"><label>한 줄 메모 (선택)</label>
         <input class="input" id="ntSub" placeholder="예: 친구 5명 우정 여행" maxlength="120" /></div>
       <div class="input-row">
@@ -1656,6 +1797,11 @@
       <div class="actions"><button class="btn primary" data-act="create-trip">여행 만들기</button></div>
     `);
 
+    const ntPin = $('#ntPin');
+    if (ntPin) ntPin.addEventListener('input', () => {
+      const clean = ntPin.value.replace(/[^\d]/g, '').slice(0, 4);
+      if (clean !== ntPin.value) ntPin.value = clean;
+    });
     const box = $('#ntFriendBox');
     let template = 'twoFamilies';
     let count = 5;
@@ -1677,8 +1823,11 @@
     $('#sheetBody [data-act="create-trip"]').addEventListener('click', async () => {
       const name = $('#ntName').value.trim();
       if (!name) { toast('여행 이름을 적어 주세요.', true); $('#ntName').focus(); return; }
+      const pinValue = ($('#ntPin').value || '').trim();
+      if (!/^\d{4}$/.test(pinValue)) { toast('4자리 입장 비밀번호를 정해 주세요.', true); $('#ntPin').focus(); return; }
       const body = {
         name,
+        pin: pinValue,
         subtitle: $('#ntSub').value.trim(),
         startDate: $('#ntStart').value,
         endDate: $('#ntEnd').value,
@@ -1689,9 +1838,10 @@
       };
       try {
         const trip = await api('/trips', { method: 'POST', body });
+        if (trip && trip.token) setPinToken(trip.token); // 만든 사람은 바로 열린 상태로 들어간다
         state.trip = null;
         applyTrip(trip);
-        state.trips = (await api('/trips')).trips;
+        await refreshTripList();
         closeSheet();
         toast('새 여행을 만들었어요 ✈️');
       } catch (err) {
@@ -2054,10 +2204,10 @@
         <button class="btn soft" data-act="new-participant">＋ 참여자 추가</button>
       </div>
 
-      ${state.pinLocked ? `
       <div class="settings-block">
-        <div class="section-title"><h3>입장 비밀번호</h3><span class="hint">4자리</span></div>
+        <div class="section-title"><h3>입장 비밀번호</h3><span class="hint">이 여행 · 4자리</span></div>
         <section class="card card-pad pin-card">
+          ${t.locked ? `
           <div class="pin-fields">
             <div class="field"><label for="stPinCur">현재 비밀번호</label>
               <input class="input pin-input" id="stPinCur" type="password" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="••••" aria-label="현재 입장 비밀번호 4자리" /></div>
@@ -2065,9 +2215,13 @@
               <input class="input pin-input" id="stPinNew" type="password" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="••••" aria-label="새 입장 비밀번호 4자리" /></div>
           </div>
           <button class="btn soft st-pin-btn" data-act="change-pin">비밀번호 변경</button>
-          <div class="note">바꾸면 지금까지 열어 둔 기기는 모두 잠기고, 새 비밀번호를 한 번 더 입력해야 열려요.</div>
+          <div class="note">이 여행만의 비밀번호예요. 바꾸면 이 여행을 열어 둔 다른 기기만 다시 잠기고, 다른 여행은 그대로 열려 있어요.</div>` : `
+          <div class="field"><label for="stPinSet">새 비밀번호 4자리</label>
+            <input class="input pin-input pin-visible" id="stPinSet" inputmode="numeric" maxlength="4" pattern="\\d{4}" autocomplete="off" placeholder="예: 1234" aria-label="새 입장 비밀번호 4자리" /></div>
+          <button class="btn soft st-pin-btn" data-act="setup-pin">비밀번호 설정</button>
+          <div class="note">아직 비밀번호가 없어서 링크(초대 코드)를 받은 사람이면 누구나 이 여행을 열 수 있어요. 4자리를 정하면 목록에는 이 기기에서만 보이고, 받은 사람은 비밀번호를 넣어야 열려요.</div>`}
         </section>
-      </div>` : ''}
+      </div>
 
       <div class="settings-block">
         <div class="section-title"><h3>함께 쓰는 링크</h3><span class="hint">로그인 없이 공유</span></div>
@@ -2123,16 +2277,42 @@
       if (label) label.textContent = `환율 (1 ${cur.value} = ?원)`;
     });
 
-    // 입장 비밀번호 변경 — 현재 4자리 확인 후 교체(바꾸면 다른 기기 토큰은 모두 무효)
+    // 입장 비밀번호 변경 — 현재 4자리 확인 후 교체(이 여행의 다른 기기 토큰만 무효)
     const pinCur = $('#stPinCur');
     const pinNew = $('#stPinNew');
-    [pinCur, pinNew].forEach((el) => {
+    const pinSet = $('#stPinSet');
+    [pinCur, pinNew, pinSet].forEach((el) => {
       if (!el) return;
       el.addEventListener('input', () => {
         const clean = el.value.replace(/[^\d]/g, '').slice(0, 4);
         if (clean !== el.value) el.value = clean;
       });
     });
+    const setupBtn = $('#view [data-act="setup-pin"]');
+    if (setupBtn) setupBtn.addEventListener('click', async () => {
+      const pinValue = (pinSet && pinSet.value || '').trim();
+      if (!/^\d{4}$/.test(pinValue)) { toast('4자리 숫자로 정해 주세요.', true); if (pinSet) pinSet.focus(); return; }
+      setupBtn.disabled = true;
+      try {
+        const res = await fetch(`${API}/trips/${state.trip.id}/pin/setup`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...pinHeaders() },
+          body: JSON.stringify({ pin: pinValue }),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok) throw new Error((data && data.error) || '비밀번호를 설정하지 못했어요.');
+        setPinToken(data && data.token);
+        state.trip.locked = true;
+        state.tripLocked = true;
+        await refreshTripList();
+        renderView();
+        toast('이 여행의 입장 비밀번호를 정했어요');
+      } catch (err) {
+        toast(err.message, true);
+        setupBtn.disabled = false;
+      }
+    });
+
     const pinBtn = $('#view [data-act="change-pin"]');
     if (pinBtn) pinBtn.addEventListener('click', async () => {
       const currentPin = (pinCur && pinCur.value || '').trim();
@@ -2142,7 +2322,7 @@
       if (currentPin === newPin) { toast('지금과 다른 비밀번호로 정해 주세요.', true); pinNew.focus(); return; }
       pinBtn.disabled = true;
       try {
-        const res = await fetch(`${API}/pin/change`, {
+        const res = await fetch(`${API}/trips/${state.trip.id}/pin/change`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...pinHeaders() },
           body: JSON.stringify({ currentPin, pin: newPin }),
@@ -2152,7 +2332,6 @@
           throw new Error((data && data.error) || '비밀번호를 바꾸지 못했어요.');
         }
         setPinToken(data && data.token);
-        state.pinLocked = true;
         if (pinCur) pinCur.value = '';
         if (pinNew) pinNew.value = '';
         toast('입장 비밀번호를 바꿨어요');
@@ -2248,7 +2427,12 @@
       message: `‘${esc(t.name)}’의 지출 ${t.expenses.length}건과 일정 ${t.itinerary.length}건이 함께 사라져요. 되돌릴 수 없어요.`,
       confirmLabel: '삭제',
       onConfirm: async () => {
-        await api(`/trips/${t.id}`, { method: 'DELETE' });
+        deletingTripId = t.id;
+        try {
+          await api(`/trips/${t.id}`, { method: 'DELETE' });
+        } finally {
+          setTimeout(() => { deletingTripId = null; }, 1500);
+        }
         cacheRemoveTrip(t.id); // 폰에 저장해 둔 이 여행도 바로 지운다
         await photoCache.removeTrip(t.id); // 사진도 폰에서 지운다
         releaseTripPhotoUrls(t.id);
@@ -2257,10 +2441,9 @@
         cacheSaveList(list);
         closeSheet();
         if (list.length) {
-          applyTrip(await api(`/trips/${list[0].id}`));
+          await openTripRef(list[0].id);
         } else {
           resetToEmpty();
-          setTimeout(openNewTripSheet, 320);
         }
         toast('여행을 삭제했어요');
       },
@@ -2814,6 +2997,7 @@
   let pollTimer = null;
   let pollingStarted = false;
   let syncingOnline = false;
+  let deletingTripId = null; // 내가 지운 여행의 404 는 따로 알리지 않는다
   async function syncNow({ force = false } = {}) {
     // 데이터 아끼기 중에는 스스로 서버에 묻지 않는다 — 직접 새로고침·저장(force/별도 api 호출)만 통신
     if (state.dataSaver && !force) return;
@@ -2830,12 +3014,13 @@
       }
     } catch (err) {
       if (err.status === 404) {
+        if (deletingTripId && (!state.trip || state.trip.id === deletingTripId)) { setSync('off'); return; }
         toast('이 여행이 삭제되었어요.', true);
         const list = (await api('/trips').catch(() => ({ trips: [] }))).trips;
         state.trips = list;
         cacheSaveList(list);
-        if (list.length) applyTrip(await api(`/trips/${list[0].id}`));
-        else { resetToEmpty(); setTimeout(openNewTripSheet, 320); }
+        if (list.length) await openTripRef(list[0].id);
+        else resetToEmpty();
       } else if (err.offline) {
         markOffline();
       } else {
@@ -3000,14 +3185,12 @@
         case 'settle-transfer': settleTransfer(act); break;
         case 'undo-settlement': confirmUndoSettlement(id); break;
         case 'new-trip': openNewTripSheet(); break;
+        case 'join-trip': openJoinSheet(); break;
         case 'toggle-data-saver': setDataSaver(!state.dataSaver); break;
+        case 'open-trip': openTripRef(id); break;
         case 'switch-trip': {
-          api(`/trips/${id}`).then((trip) => {
-            state.trip = null;
-            applyTrip(trip);
-            closeSheet();
-            toast('여행을 바꿨어요');
-          }).catch((err) => toast(err.message, true));
+          closeSheet();
+          openTripRef(id);
           break;
         }
         default: break;
@@ -3071,7 +3254,7 @@
     const m = location.pathname.match(/^\/t\/([A-Za-z0-9]+)/);
     if (m) entryCode = m[1].toUpperCase();
     const q = new URLSearchParams(location.search).get('trip');
-    if (q) entryCode = q.toUpperCase();
+    if (q) entryCode = q.toUpperCase().trim();
     const last = localStorage.getItem(LS_LAST);
 
     // 데이터 아끼기 — 폰에 저장해 둔 여행이 있으면 서버에 묻지 않고 바로 그린다.
@@ -3099,7 +3282,6 @@
       // 서버 목록과 폰 저장 목록을 똑같이 맞춘다 — 다른 기기에서 지운 여행은 폰에서도 사라진다
       cacheSaveList(trips);
     } catch (err) {
-      if (err.status === 401) return; // 잠금 화면이 이미 떠 있음
       const cached = cacheRead();
       if (err.offline && cached && cached.trips.length) openFromCache(cached, entryCode || last);
       else if (err.offline) showOfflineNotice();
@@ -3111,41 +3293,26 @@
       return;
     }
 
-    let target = null;
-    if (entryCode) target = trips.find((t) => t.code === entryCode) || null;
-    if (!target) {
-      // 코드로 못 찾으면 전체 여행에서 코드 검색
-      if (entryCode) {
-        for (const s of trips) {
-          try {
-            const full = await api(`/trips/${s.id}`);
-            if (full.code === entryCode) { target = s; break; }
-          } catch { /* skip */ }
-        }
-      }
+    // 초대 링크(/t/코드)나 ?trip=코드 — 그 여행을 바로 연다.
+    // 잠겨 있으면 401 과 함께 여행 이름이 오므로 그 여행의 비밀번호 화면을 띄운다.
+    if (entryCode) {
+      await openTripRef(entryCode);
+      finishBoot();
+      return;
     }
-    if (!target && last) target = trips.find((t) => t.code === last) || null;
-    if (!target) target = trips[0] || null;
 
+    // 마지막으로 보던 여행이 아직 이 기기에서 열리는 여행이면 바로 그 여행을 연다.
+    const target = last ? trips.find((t) => t.code === last) : null;
     if (target) {
-      try {
-        applyTrip(await api(`/trips/${target.id}`));
-      } catch (err) {
-        if (err.status === 401) return;
-        const cached = cacheRead();
-        if (err.offline && cached && (cached.tripsById || {})[target.id]) openFromCache(cached, target.code);
-        else if (err.offline) showOfflineNotice();
-        else {
-          $('#view').innerHTML = `<section class="card empty"><div class="emo">😢</div><div class="t">불러오지 못했어요</div><div class="s">${esc(err.message)}</div><div style="margin-top:12px"><button class="btn primary" onclick="location.reload()">다시 시도</button></div></section>`;
-          setSync('off');
-        }
-      }
-    } else {
-      resetToEmpty();
-      openNewTripSheet();
+      await openTripRef(target.id);
+      finishBoot();
+      return;
     }
-    if (entryCode && !target) toast('그 여행 코드를 찾지 못했어요.');
 
+    // 처음 열었는데 열 수 있는 여행이 하나뿐이어도 목록을 먼저 보여 준다 — 누르면 들어간다.
+
+    // 그 밖에는 여행 목록(없으면 초대 코드·새 여행 안내)
+    renderTripList();
     finishBoot();
   }
 
@@ -3155,19 +3322,6 @@
     state.dataSaver = dataSaverStored();
     renderTabs();
     paintOffline();
-    // 입장 비밀번호가 설정된 서버라면 먼저 잠금 화면을 띄운다(정적 파일만 내려오고 여행 데이터는 401).
-    const status = await fetchPinStatus();
-    state.pinLocked = Boolean(status && status.locked);
-    if (status === undefined) {
-      // 오프라인 — 잠금 여부를 물어볼 수 없다.
-      // 한 번 잠금을 푼 기기(토큰·저장 내용 있음)면 잠금 화면으로 막지 않고 저장해 둔 내용으로 연다.
-      await startApp();
-      return;
-    }
-    if (status && status.locked && !status.unlocked) {
-      openLock();
-      return;
-    }
     await startApp();
   }
 

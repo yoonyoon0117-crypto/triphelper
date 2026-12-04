@@ -163,6 +163,11 @@ async function run() {
   await page.goto(base, { waitUntil: 'networkidle' });
   await page.waitForSelector('#view .section-title');
   await page.waitForTimeout(400);
+  // 처음 여는 기기: 여행 목록이 먼저 보이고, 누르면 그 여행이 열린다 (잠금 화면이 아니라 목록)
+  assert.ok(await page.$('#view [data-act="open-trip"]'), '여행 목록이 먼저 보인다');
+  assert.ok(!(await page.getAttribute('#lockScreen', 'class')).includes('is-open'), '전역 잠금 화면 없음');
+  await page.click('#view [data-act="open-trip"]');
+  await page.waitForTimeout(500);
 
   assert.equal(await page.title(), 'Trip helper✈️');
   assert.equal(await page.getAttribute('meta[name="apple-mobile-web-app-title"]', 'content'), 'Trip helper✈️');
@@ -1079,12 +1084,14 @@ async function run() {
 
   // ── 6. 친구 5명 여행 ─────────────────────────
   step('6. 친구 5명 새 여행 → 5명 균등 + 3명 부분 분담 정산');
+  const PIN_OSAKA = '5721'; // 테스트 전용 4자리 (실제 비밀번호와 무관)
   await page.click('#btnTripSwitch');
   await page.waitForSelector('[data-act="new-trip"]');
   await shot(page, '10-trip-switch.png');
   await page.click('[data-act="new-trip"]');
   await page.waitForSelector('#ntName');
   await page.fill('#ntName', '🇯🇵 오사카 친구 여행');
+  await page.fill('#ntPin', PIN_OSAKA);
   await page.fill('#ntSub', '친구 5명 우정 여행');
   await page.fill('#ntStart', '2027-01-10');
   await page.fill('#ntEnd', '2027-01-13');
@@ -1104,7 +1111,11 @@ async function run() {
   await page.waitForTimeout(250);
   const friendChips = await page.$$('#peopleStrip .person-chip:not(.is-add)');
   assert.equal(friendChips.length, 5, '친구 5명 칩');
-  const newTrip = (await api('/api/trips')).data.trips.find((t) => t.name.includes('오사카'));
+  const newTrip = await page.evaluate(() => {
+    const c = JSON.parse(localStorage.getItem('triphelper_offline_cache_v1') || '{}');
+    return (c.trips || []).find((t) => t.name.includes('오사카'));
+  });
+  assert.ok(newTrip && newTrip.locked, '새 여행은 4자리 비밀번호로 잠겨 있다');
   assert.equal(newTrip.participantCount, 5);
 
   // 5명 균등: 300,000원
@@ -1133,7 +1144,9 @@ async function run() {
   await page.click('[data-act="save-expense"]');
   await page.waitForTimeout(800);
 
-  const friendsTrip = (await api(`/api/trips/${newTrip.id}`)).data;
+  const friendsTrip = await (await fetch(`${base}/api/trips/${newTrip.id}`, {
+    headers: { 'X-Trip-Pin-Token': await page.evaluate(() => localStorage.getItem('trip-helper:pin-token')) },
+  })).json();
   assert.equal(friendsTrip.settlement.totalKrw, 390000);
   const fNet = Object.fromEntries(friendsTrip.settlement.participants.map((p) => [p.name, p.net]));
   assert.equal(fNet['친구 1'], 210000);
@@ -1157,8 +1170,13 @@ async function run() {
   page2.on('console', (m) => { if (m.type() === 'error') errors.push(`page2 console: ${m.text()}`); });
   await page2.goto(`${base}/t/${friendsTrip.code}`, { waitUntil: 'networkidle' });
   await page2.waitForSelector('#tabbar');
-  await page2.waitForTimeout(500);
-  assert.match(await page2.textContent('#tripName'), /오사카/);
+  // 잠긴 여행 링크이므로 그 여행의 비밀번호를 묻는다 (어느 여행인지 이름을 보여 준다)
+  await page2.waitForSelector('#lockScreen.is-open', { timeout: 12000 });
+  assert.match(await page2.textContent('#lockTitle'), /오사카/);
+  for (const d of PIN_OSAKA) await page2.click(`#lockPad [data-key="${d}"]`);
+  await page2.waitForFunction(() => document.querySelector('#tripName').textContent.includes('오사카'), null, { timeout: 15000 });
+  assert.ok(!(await page2.getAttribute('#lockScreen', 'class')).includes('is-open'), '비밀번호를 넣으면 열린다');
+  assert.match(await page2.evaluate(() => localStorage.getItem('trip-helper:pin-token')), /^t1\./);
   await page2.click('#tabbar .tab[data-tab="settle"]');
   await page2.waitForSelector('.hero');
   await page2.waitForTimeout(250);
@@ -1230,7 +1248,7 @@ async function run() {
     return null;
   });
   assert.ok(precachedFonts, '폰트 프리캐시 없음 (오프라인 로드 불가)');
-  assert.equal(precachedFonts.cache, 'trip-helper-v21', `캐시 버전: ${precachedFonts.cache}`);
+  assert.equal(precachedFonts.cache, 'trip-helper-v22', `캐시 버전: ${precachedFonts.cache}`);
   console.log(`   프리캐시: ${precachedFonts.cache} → ${precachedFonts.paths.join(', ')}`);
   const viewport = await page.getAttribute('meta[name="viewport"]', 'content');
   assert.match(viewport, /viewport-fit=cover/);
@@ -1510,133 +1528,211 @@ async function run() {
   assert.equal(left, 0, '모든 여행이 삭제됨');
   const cacheAfterAll = await page.evaluate(() => localStorage.getItem('triphelper_offline_cache_v1'));
   assert.equal(cacheAfterAll, null, '여행이 모두 사라지면 폰의 오프라인 캐시 키도 삭제');
-  await page.waitForSelector('#ntName', { timeout: 8000 });
-  assert.match(await page.textContent('#sheetTitle'), /새 여행/);
+  // 모든 여행을 지우면 '초대 코드 / 새 여행' 안내가 보인다 (목록 0개)
+  await page.waitForSelector('[data-act="new-trip"]', { timeout: 8000 });
+  assert.match(await page.textContent('#view'), /초대 코드로 여행 열기/);
+  assert.match(await page.textContent('#view'), /새 여행 만들기/);
+  await shot(page, '15-empty-welcome.png');
 
-  // ── 10. 4자리 입장 비밀번호 잠금 ─────────────
-  // (테스트 서버에만 설정 — 실제 서비스 비밀번호와 무관한 임의 숫자)
-  step('10. 4자리 PIN 잠금 화면 · 한 번 입력하면 기억');
-  const TEST_PIN = '5729';
-  const TEST_PIN_NEW = '8314';
-  assert.equal(await page.evaluate(() => localStorage.getItem('trip-helper:pin-token')), null);
+  // 초대 코드 입력 화면 — 없는 코드는 친절한 안내
+  await page.click('[data-act="join-trip"]');
+  await page.waitForSelector('#joinCode');
+  assert.match(await page.textContent('#sheetTitle'), /초대 코드/);
+  await page.fill('#joinCode', 'ZZZ999');
+  await page.click('[data-act="join-go"]');
+  await page.waitForTimeout(900);
+  assert.match(await page.textContent('#toast'), /여행을 찾지 못했어요/);
+  await page.waitForSelector('[data-act="new-trip"]');
 
-  const setupRes = await fetch(`${base}/api/pin/setup`, {
+  // ── 10. 여행별 4자리 PIN — 만들 때 정하고, 그 여행만 잠근다 ─────
+  // (테스트 서버에만 쓰는 임의 숫자 — 실제 서비스 비밀번호와 무관)
+  step('10. 여행별 PIN — 새 여행 만들 때 4자리 정하기 · 만든 기기는 바로 열림');
+  const PIN_A = '3164';
+  const PIN_A_NEW = '8429';
+  const PIN_B = '7052';
+
+  await page.click('[data-act="new-trip"]');
+  await page.waitForSelector('#ntName');
+  await page.fill('#ntName', '잠금 여행 A');
+  await page.fill('#ntSub', 'PIN 테스트');
+  await page.fill('#ntStart', '2027-08-01');
+  await page.fill('#ntEnd', '2027-08-04');
+  // 4자리 비밀번호를 넣지 않으면 만들 수 없다
+  await page.click('[data-act="create-trip"]');
+  await page.waitForTimeout(300);
+  assert.match(await page.textContent('#toast'), /4자리 입장 비밀번호/);
+  await page.fill('#ntPin', '12');
+  await page.click('[data-act="create-trip"]');
+  await page.waitForTimeout(300);
+  assert.match(await page.textContent('#toast'), /4자리 입장 비밀번호/);
+  await page.fill('#ntPin', PIN_A);
+  await shot(page, '16-new-trip-pin.png');
+  await page.click('[data-act="create-trip"]');
+  await page.waitForFunction(() => document.querySelector('#tripName').textContent.includes('잠금 여행 A'), null, { timeout: 15000 });
+  assert.ok(!(await page.getAttribute('#lockScreen', 'class')).includes('is-open'), '만든 기기에서는 다시 묻지 않는다');
+  await page.waitForTimeout(600);
+
+  const cachedA = await page.evaluate(() => JSON.parse(localStorage.getItem('triphelper_offline_cache_v1') || '{}'));
+  const tripA = (cachedA.trips || []).find((t) => t.name === '잠금 여행 A');
+  assert.ok(tripA, '만든 여행이 목록에 보인다');
+  assert.equal(tripA.locked, true, '목록에 잠금 표시(locked)');
+  const pageToken = await page.evaluate(() => localStorage.getItem('trip-helper:pin-token'));
+  assert.match(pageToken, /^t1\./);
+
+  // 두 번째 여행 B — 비밀번호 없이 만들고(설정에서 정하는 흐름), 지금은 누구나 목록에서 본다
+  const tripB = await fetch(`${base}/api/trips`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ pin: TEST_PIN }),
-  });
-  assert.equal(setupRes.status, 200, 'PIN 설정');
-  const setupBody = await setupRes.json();
-  assert.equal(setupBody.locked, true);
+    body: JSON.stringify({ name: '비번 없는 여행 B', startDate: '2027-09-01', endDate: '2027-09-03', localCurrency: 'EUR', exchangeRate: 1500, template: 'twoFamilies' }),
+  }).then((r) => r.json());
+  assert.ok(tripB.id && !tripB.locked, 'B 는 아직 비밀번호가 없다');
 
-  // 설정 전에 열어 둔 기기도, 새로 열면 잠금 화면이 뜼다
-  await page.goto(base, { waitUntil: 'networkidle' });
-  await page.waitForSelector('#lockScreen.is-open');
-  assert.match(await page.textContent('#lockScreen'), /비밀번호 4자리/);
-  assert.equal(await page.$$eval('#lockScreen .lock-dot', (els) => els.length), 4, '4자리 도트');
-  assert.equal(await page.$$eval('#lockScreen .lock-key[data-key]', (els) => els.length), 11, '0~9 + 지우기 키');
-  await shot(page, '15-lock.png');
+  // 새 기기(아무것도 모르는 사람) — 잠긴 A 는 목록에 없고, 비번 없는 B 만 보인다
+  const guestCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, locale: 'ko-KR' });
+  const guest = await guestCtx.newPage();
+  guest.setDefaultTimeout(20000);
+  guest.on('pageerror', (e) => errors.push(`guest pageerror: ${e.message}`));
+  guest.on('console', (m) => { if (m.type() === 'error') errors.push(`guest console: ${m.text()}`); });
+  await guest.goto(`${base}/`, { waitUntil: 'networkidle' });
+  await guest.waitForSelector('#view [data-act="open-trip"]');
+  await guest.waitForTimeout(500);
+  const guestText = await guest.textContent('#view');
+  assert.match(guestText, /비번 없는 여행 B/, '비밀번호 없는 여행은 목록에 보인다');
+  assert.doesNotMatch(guestText, /잠금 여행 A/, '잠긴 여행은 목록에 보이지 않는다');
+  const guestRows = await guest.$$eval('#view [data-act="open-trip"]', (els) => els.map((e) => e.dataset.id));
+  assert.deepEqual(guestRows, [tripB.id], '목록에는 B 하나만');
+  assert.ok(!(await guest.getAttribute('#lockScreen', 'class')).includes('is-open'), '전역 잠금 화면은 없다');
+  await shot(guest, '17-guest-list.png');
 
-  // 인증 없이 API 는 401
-  const anon = await fetch(`${base}/api/trips`);
-  assert.equal(anon.status, 401);
+  // ── 10-1. 초대 코드로 잠긴 여행 열기 — 그 여행의 비밀번호를 묻는다 ──
+  step('10-1. 초대 코드로 잠긴 여행 열기 — 여행 이름과 함께 PIN 입력');
+  await guest.click('#view [data-act="join-trip"]');
+  await guest.waitForSelector('#joinCode');
+  await guest.fill('#joinCode', tripA.code);
+  await guest.click('[data-act="join-go"]');
+  await guest.waitForSelector('#lockScreen.is-open', { timeout: 15000 });
+  assert.match(await guest.textContent('#lockTitle'), /잠금 여행 A/, '어느 여행인지 이름을 보여 준다');
+  assert.equal(await guest.$$eval('#lockScreen .lock-dot', (els) => els.length), 4, '4자리 도트');
+  assert.equal(await guest.$$eval('#lockScreen .lock-key[data-key]', (els) => els.length), 11, '0~9 + 지우기 키');
+  assert.ok(await guest.$('#lockSwitch'), '다른 여행 고르기 버튼');
+  await shot(guest, '18-lock-trip.png');
 
   // 틀린 비밀번호 → 안내 + 입력 초기화
-  for (const d of '0000') await page.click(`#lockPad [data-key="${d}"]`);
-  await page.waitForSelector('#lockMsg.is-err');
-  assert.match(await page.textContent('#lockMsg'), /비밀번호가 맞지 않아요/);
-  await page.waitForTimeout(200);
-  assert.equal(await page.$$eval('#lockDots .lock-dot.is-on', (els) => els.length), 0, '틀리면 다시 비움');
-  assert.match(await page.getAttribute('#lockScreen', 'class'), /is-open/);
-  await shot(page, '16-lock-wrong.png');
+  for (const d of '0000') await guest.click(`#lockPad [data-key="${d}"]`);
+  await guest.waitForSelector('#lockMsg.is-err');
+  assert.match(await guest.textContent('#lockMsg'), /비밀번호가 맞지 않아요/);
+  await guest.waitForTimeout(200);
+  assert.equal(await guest.$$eval('#lockDots .lock-dot.is-on', (els) => els.length), 0, '틀리면 다시 비움');
+  await shot(guest, '19-lock-wrong.png');
 
   // 지우기 키도 동작
-  for (const d of '12') await page.click(`#lockPad [data-key="${d}"]`);
-  assert.equal(await page.$$eval('#lockDots .lock-dot.is-on', (els) => els.length), 2);
-  await page.click('#lockPad [data-key="del"]');
-  assert.equal(await page.$$eval('#lockDots .lock-dot.is-on', (els) => els.length), 1);
-  await page.click('#lockPad [data-key="del"]');
+  for (const d of '12') await guest.click(`#lockPad [data-key="${d}"]`);
+  assert.equal(await guest.$$eval('#lockDots .lock-dot.is-on', (els) => els.length), 2);
+  await guest.click('#lockPad [data-key="del"]');
+  assert.equal(await guest.$$eval('#lockDots .lock-dot.is-on', (els) => els.length), 1);
+  await guest.click('#lockPad [data-key="del"]');
 
-  // 맞는 비밀번호 → 바로 열리고 토큰을 저장한다
-  for (const d of TEST_PIN) await page.click(`#lockPad [data-key="${d}"]`);
-  await page.waitForFunction(() => !document.querySelector('#lockScreen').classList.contains('is-open'), null, { timeout: 10000 });
-  const storedToken = await page.evaluate(() => localStorage.getItem('trip-helper:pin-token'));
-  assert.ok(storedToken && storedToken.startsWith('p1.'), 'localStorage 에 토큰 저장');
-  const authed = await fetch(`${base}/api/trips`, { headers: { 'X-Trip-Pin-Token': storedToken } });
-  assert.equal(authed.status, 200, '토큰으로 API 통과');
+  // 맞는 비밀번호 → 열리고 그 뒤로는 목록에도 A 가 들어온다
+  for (const d of PIN_A) await guest.click(`#lockPad [data-key="${d}"]`);
+  await guest.waitForFunction(() => document.querySelector('#tripName').textContent.includes('잠금 여행 A'), null, { timeout: 15000 });
+  assert.ok(!(await guest.getAttribute('#lockScreen', 'class')).includes('is-open'), '비밀번호를 넣으면 열린다');
+  const guestToken = await guest.evaluate(() => localStorage.getItem('trip-helper:pin-token'));
+  assert.ok(guestToken && guestToken.startsWith('t1.'), 'localStorage 에 토큰 저장');
+  const guestListCodes = (await (await fetch(`${base}/api/trips`, { headers: { 'X-Trip-Pin-Token': guestToken } })).json()).trips.map((t) => t.code);
+  assert.ok(guestListCodes.includes(tripA.code) && guestListCodes.includes(tripB.code), '연 뒤에는 목록에 A 와 B');
 
-  // 다음에 다시 열어도 묻지 않는다 (localStorage 토큰)
-  await page.goto(`${base}/`, { waitUntil: 'networkidle' });
-  await page.waitForSelector('#tabbar');
-  await page.waitForTimeout(700);
-  assert.ok(!(await page.getAttribute('#lockScreen', 'class')).includes('is-open'), '재접속 시 잠금 화면 없음');
+  // 다시 열어도 묻지 않는다 (같은 기기 토큰)
+  await guest.goto(`${base}/`, { waitUntil: 'networkidle' });
+  await guest.waitForSelector('#tabbar');
+  await guest.waitForTimeout(900);
+  assert.ok(!(await guest.getAttribute('#lockScreen', 'class')).includes('is-open'), '재접속 시 잠금 화면 없음');
+  assert.match(await guest.textContent('#tripName'), /잠금 여행 A/);
 
-  // ── 11. 설정 탭에서 입장 비밀번호 변경 ────────
-  step('11. 설정 탭 — 입장 비밀번호 변경 (기존 기기 토큰 무효)');
-  const seeded = await fetch(`${base}/api/trips`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Trip-Pin-Token': storedToken },
-    body: JSON.stringify({ name: '잠금 테스트 여행', startDate: '2027-03-01', endDate: '2027-03-03', localCurrency: 'EUR', exchangeRate: 1500, template: 'twoFamilies' }),
-  }).then((r) => r.json());
-  assert.ok(seeded.id);
-  await page.goto(`${base}/t/${seeded.code}`, { waitUntil: 'networkidle' });
-  await page.waitForSelector('#tabbar');
+  // ── 11. 설정에서 '비밀번호 설정' — 비번 없던 여행 B 를 잠근다 ──
+  step('11. 설정 탭 — 비밀번호 없는 여행에 4자리 정하기');
+  await page.click('#btnTripSwitch');
+  await page.waitForSelector(`[data-act="switch-trip"][data-id="${tripB.id}"]`);
+  await page.click(`[data-act="switch-trip"][data-id="${tripB.id}"]`);
+  await page.waitForFunction(() => document.querySelector('#tripName').textContent.includes('비번 없는 여행 B'), null, { timeout: 12000 });
+  await page.click('#tabbar .tab[data-tab="settings"]');
+  await page.waitForSelector('#stPinSet');
+  assert.match(await page.textContent('#view'), /비밀번호 설정/);
+  await page.locator('#stPinSet').scrollIntoViewIfNeeded();
+  await page.waitForTimeout(250);
+  await shot(page, '20-settings-set-pin.png');
+  await page.fill('#stPinSet', PIN_B);
+  await page.click('#view [data-act="setup-pin"]');
+  await page.waitForSelector('#stPinCur', { timeout: 8000 });
+  assert.match(await page.textContent('#view'), /비밀번호 변경/, '설정하면 변경 폼으로 바뀐다');
+  assert.match(await page.textContent('#toast'), /입장 비밀번호를 정했어요/);
+
+  // 이제 B 는 잠겼다 — 다른 사람의 목록에서 사라진다
+  const anonB = await fetch(`${base}/api/trips/${tripB.code}`);
+  assert.equal(anonB.status, 401, '토큰 없는 기기에서는 B 도 잠긴다');
+  await guest.click('#btnTripSwitch');
+  await guest.waitForSelector('#sheetBody [data-act="switch-trip"]');
+  await guest.waitForTimeout(400);
+  const guestSheet = await guest.textContent('#sheetBody');
+  assert.match(guestSheet, /잠금 여행 A/);
+  assert.doesNotMatch(guestSheet, /비번 없는 여행 B/, '잠근 뒤에는 남의 목록에 없다');
+  await guest.click('.sheet-close');
+  await guest.waitForTimeout(400);
+
+  // ── 11-1. 다른 여행을 하나 더 열기 — 초대 코드 + 그 여행의 PIN ──
+  step('11-1. 두 번째 여행도 열면 한 기기에서 두 여행이 각자 열린 채로 남는다');
+  await guest.goto(`${base}/t/${tripB.code}`, { waitUntil: 'networkidle' });
+  await guest.waitForSelector('#lockScreen.is-open', { timeout: 15000 });
+  assert.match(await guest.textContent('#lockTitle'), /비번 없는 여행 B/);
+  for (const d of PIN_B) await guest.click(`#lockPad [data-key="${d}"]`);
+  await guest.waitForFunction(() => document.querySelector('#tripName').textContent.includes('비번 없는 여행 B'), null, { timeout: 15000 });
+  // A 로 돌아가도 다시 묻지 않는다 (토큰 하나에 두 여행)
+  await guest.click('#btnTripSwitch');
+  await guest.waitForSelector(`[data-act="switch-trip"][data-id="${tripA.id}"]`);
+  await guest.click(`[data-act="switch-trip"][data-id="${tripA.id}"]`);
+  await guest.waitForFunction(() => document.querySelector('#tripName').textContent.includes('잠금 여행 A'), null, { timeout: 12000 });
+  assert.ok(!(await guest.getAttribute('#lockScreen', 'class')).includes('is-open'), 'A 는 이미 열려 있어 다시 묻지 않는다');
+  await shot(guest, '21-two-trips.png');
+
+  // ── 11-2. A 의 비밀번호를 바꾸면 A 만 다시 잠긴다 ──
+  step('11-2. 비밀번호 변경 — 그 여행만 다시 잠기고 다른 여행은 그대로');
+  await page.click('#btnTripSwitch');
+  await page.waitForSelector(`[data-act="switch-trip"][data-id="${tripA.id}"]`);
+  await page.click(`[data-act="switch-trip"][data-id="${tripA.id}"]`);
+  await page.waitForFunction(() => document.querySelector('#tripName').textContent.includes('잠금 여행 A'), null, { timeout: 12000 });
   await page.click('#tabbar .tab[data-tab="settings"]');
   await page.waitForSelector('#stPinCur');
-  assert.match(await page.textContent('#view'), /입장 비밀번호/);
-  await page.locator('#stPinCur').scrollIntoViewIfNeeded();
-  await page.waitForTimeout(300);
-  await shot(page, '17-settings-pin.png');
-
-  await page.fill('#stPinCur', TEST_PIN);
-  await page.fill('#stPinNew', TEST_PIN_NEW);
+  await page.fill('#stPinCur', PIN_A);
+  await page.fill('#stPinNew', PIN_A_NEW);
   await page.click('#view [data-act="change-pin"]');
   await page.waitForTimeout(900);
   assert.match(await page.textContent('#toast'), /입장 비밀번호를 바꿨어요/);
-  const tokenAfterChange = await page.evaluate(() => localStorage.getItem('trip-helper:pin-token'));
-  assert.ok(tokenAfterChange && tokenAfterChange !== storedToken, '새 토큰으로 교체');
+  assert.ok(await page.evaluate(() => localStorage.getItem('trip-helper:pin-token')));
 
-  // 예전 토큰은 즉시 무효 → 다른 기기는 다시 잠금다
-  assert.equal((await fetch(`${base}/api/trips`, { headers: { 'X-Trip-Pin-Token': storedToken } })).status, 401);
-  const otherCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: 'ko-KR' });
-  const otherPage = await otherCtx.newPage();
-  await otherPage.goto(`${base}/t/${seeded.code}`, { waitUntil: 'networkidle' });
-  await otherPage.waitForSelector('#lockScreen.is-open');
-  for (const d of TEST_PIN) await otherPage.click(`#lockPad [data-key="${d}"]`);
-  await otherPage.waitForSelector('#lockMsg.is-err');
-  assert.match(await otherPage.textContent('#lockMsg'), /비밀번호가 맞지 않아요/, '바꾼 뒤에는 예전 비밀번호 불가');
-  for (const d of TEST_PIN_NEW) await otherPage.click(`#lockPad [data-key="${d}"]`);
-  await otherPage.waitForFunction(() => document.querySelector('#tripName').textContent.includes('잠금 테스트'), null, { timeout: 10000 });
-  assert.ok(!(await otherPage.getAttribute('#lockScreen', 'class')).includes('is-open'), '새 비밀번호로 열림');
-  await otherPage.screenshot({ path: path.join(SHOT_DIR, '18-lock-new-pin.png') });
-  await otherCtx.close();
+  // 이 기기(guest)는 A 에서 401 → A 의 폰 저장만 지우고 A 의 잠금 화면을 띄운다
+  const cacheBefore = await guest.evaluate(() => JSON.parse(localStorage.getItem('triphelper_offline_cache_v1') || '{}'));
+  assert.ok(cacheBefore.tripsById && cacheBefore.tripsById[tripA.id], 'A 저장 있음');
+  assert.ok(cacheBefore.tripsById && cacheBefore.tripsById[tripB.id], 'B 저장 있음');
+  await guest.click('#btnRefresh');
+  await guest.waitForSelector('#lockScreen.is-open', { timeout: 12000 });
+  assert.match(await guest.textContent('#lockTitle'), /잠금 여행 A/);
+  await guest.waitForTimeout(400);
+  const cacheAfter = await guest.evaluate(() => JSON.parse(localStorage.getItem('triphelper_offline_cache_v1') || '{}'));
+  assert.ok(!cacheAfter.tripsById[tripA.id], '비밀번호가 바뀐 여행의 폰 저장은 지운다');
+  assert.ok(cacheAfter.tripsById[tripB.id], '다른 여행(B)의 저장은 그대로');
 
-  // ── 11-1. 401(비밀번호 변경·토큰 무효) → 폰에 저장한 오프라인 내용도 함께 삭제 ──
-  step('11-1. 다른 기기에서 비밀번호를 또 바꾸면 → 이 기기 401 · 폰 저장 내용도 삭제');
-  const cacheBefore401 = await page.evaluate(() => localStorage.getItem('triphelper_offline_cache_v1'));
-  assert.ok(cacheBefore401, '오프라인 캐시가 저장되어 있다');
-  // 다른 기기에서 한 번 더 바꾸면 이 기기의 쿠키·저장 토큰이 모두 무효가 된다 (실제 401)
-  const PIN_THIRD = '6047';
-  const changedAgain = await fetch(`${base}/api/pin/change`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ currentPin: TEST_PIN_NEW, pin: PIN_THIRD }),
-  });
-  assert.equal(changedAgain.status, 200, '다른 기기에서 비밀번호 재변경');
-  await page.click('#btnRefresh');
-  await page.waitForSelector('#lockScreen.is-open', { timeout: 10000 });
-  await page.waitForTimeout(300);
-  assert.equal(await page.evaluate(() => localStorage.getItem('triphelper_offline_cache_v1')), null, '401 뒤 오프라인 캐시 삭제');
-  assert.equal(await page.evaluate(() => localStorage.getItem('trip-helper:pin-token')), null, '무효 토큰도 삭제');
-  // 다시 오프라인이 되어도 예전 내용을 볼 수 없다 (잠금을 푼 적 없는 기기와 같은 안내)
-  await page.context().setOffline(true);
-  await page.reload({ waitUntil: 'domcontentloaded' });
-  await page.waitForSelector('#view');
-  await page.waitForTimeout(800);
-  assert.match(await page.textContent('#view'), /오프라인 상태예요/, '예전 내용 대신 오프라인 안내');
-  assert.doesNotMatch(await page.textContent('#tripName'), /잠금 테스트/);
-  await page.context().setOffline(false);
-  await page.waitForTimeout(400);
+  for (const d of PIN_A) await guest.click(`#lockPad [data-key="${d}"]`);
+  await guest.waitForSelector('#lockMsg.is-err');
+  assert.match(await guest.textContent('#lockMsg'), /비밀번호가 맞지 않아요/, '바꾼 뒤에는 예전 비밀번호 불가');
+  for (const d of PIN_A_NEW) await guest.click(`#lockPad [data-key="${d}"]`);
+  await guest.waitForFunction(() => document.querySelector('#tripName').textContent.includes('잠금 여행 A'), null, { timeout: 15000 });
+
+  // B 는 다시 묻지 않는다
+  await guest.click('#btnTripSwitch');
+  await guest.waitForSelector(`[data-act="switch-trip"][data-id="${tripB.id}"]`);
+  await guest.click(`[data-act="switch-trip"][data-id="${tripB.id}"]`);
+  await guest.waitForFunction(() => document.querySelector('#tripName').textContent.includes('비번 없는 여행 B'), null, { timeout: 12000 });
+  assert.ok(!(await guest.getAttribute('#lockScreen', 'class')).includes('is-open'), 'B 는 그대로 열려 있다');
+  await guestCtx.close();
 
   // ── 12. 콘솔 오류 ────────────────────────────
   step('12. 콘솔 오류 확인');

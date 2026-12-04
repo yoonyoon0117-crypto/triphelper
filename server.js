@@ -27,7 +27,7 @@ const {
   stamp,
 } = require('./lib/trips');
 const { createNaverRateClient, RateLookupError } = require('./lib/rates');
-const { PinGate, PinError } = require('./lib/pin');
+const { TripPinAuth, PinError, PIN_RE, verifyPin, makePinRecord, pinVersionOf, migrateLegacyPin } = require('./lib/pin');
 const { parseItinerary } = require('./lib/itinerary-parser');
 const {
   MAX_PHOTOS_PER_ITEM,
@@ -47,11 +47,8 @@ function createApp(store, options = {}) {
   const app = express();
   // 환율 조회 — 테스트에서는 options.rateLookup 으로 네이버 요청을 대체합니다.
   const rateLookup = options.rateLookup || createNaverRateClient();
-  // 4자리 입장 비밀번호 — options.pin 으로 테스트용 게이트를 넣을 수 있습니다.
-  const pin = options.pin || new PinGate({
-    dataDir: options.dataDir || DATA_DIR,
-    envPin: options.envPin !== undefined ? options.envPin : process.env.APP_PIN,
-  });
+  // 여행별 4자리 입장 비밀번호 — options.pin 으로 테스트용 인증기를 넣을 수 있습니다.
+  const auth = options.pin || new TripPinAuth({ dataDir: options.dataDir || (store && store.dir) || DATA_DIR });
   // 일정 사진은 DATA_DIR/photos 아래 파일로 저장한다 (Railway 볼륨 /data → 배포해도 유지)
   const photos = createPhotoStore(store.dir);
   app.disable('x-powered-by');
@@ -60,70 +57,14 @@ function createApp(store, options = {}) {
   app.use(express.json({ limit: '200kb' }));
 
   const pinCookie = (token, req) => {
-    const parts = [`trip_pin=${token}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', `Max-Age=${Math.floor(pin.tokenTtlMs / 1000)}`];
+    const parts = [`trip_pin=${token}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', `Max-Age=${Math.floor(auth.tokenTtlMs / 1000)}`];
     if (req && req.secure) parts.push('Secure'); // https(Railway)에서만 Secure — 로컬 http 테스트에서도 저장되게
     return parts.join('; ');
   };
-  const clientKey = (req) => {
+  const clientKey = (req, tripId) => {
     const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-    return fwd || req.ip || 'unknown';
+    return `${fwd || req.ip || 'unknown'}:${tripId || '-'}`;
   };
-
-  // ── API 잠금: PIN 이 설정돼 있으면 여행 데이터·환율은 인증 필수 ──
-  //    (health·pin API·정적 파일은 잠금 화면이 뜰 수 있도록 열어 둔다)
-  app.use('/api', (req, res, next) => {
-    if (!pin.locked) return next();
-    const p = req.path;
-    const isPinApi = p === '/pin' || p.startsWith('/pin/');
-    const isHealth = p === '/health';
-    const guarded = p === '/trips' || p.startsWith('/trips/') || p === '/exchange-rate' || p.startsWith('/exchange-rate/');
-    if (isPinApi || isHealth || !guarded) return next();
-    if (pin.isAuthed(req)) return next();
-    return res.status(401).json({ error: '입장 비밀번호가 필요해요.', code: 'PIN_REQUIRED' });
-  });
-
-  // ── 입장 비밀번호 API ─────────────────────────────────────
-  app.get('/api/pin/status', (req, res) => ok(res, pin.status(req)));
-
-  app.post('/api/pin/verify', (req, res) => {
-    if (!pin.locked) return ok(res, { ok: true, locked: false, unlocked: true, token: null });
-    const key = clientKey(req);
-    if (!pin.allowAttempt(key)) {
-      res.set('Retry-After', '60');
-      return res.status(429).json({ error: '시도가 너무 많아요. 1분 뒤에 다시 해 주세요.', code: 'PIN_TOO_MANY' });
-    }
-    if (!pin.verify(req.body && req.body.pin)) {
-      pin.noteFailure(key);
-      return res.status(401).json({ error: '비밀번호가 맞지 않아요.', code: 'PIN_WRONG' });
-    }
-    pin.noteSuccess(key);
-    const token = pin.issueToken();
-    res.set('Set-Cookie', pinCookie(token, req));
-    return ok(res, { ok: true, locked: true, unlocked: true, token, expiresInDays: Math.round(pin.tokenTtlMs / 86400000) });
-  });
-
-  app.post('/api/pin/setup', async (req, res, next) => {
-    try {
-      await pin.setup(req.body && req.body.pin);
-      const token = pin.issueToken();
-      res.set('Set-Cookie', pinCookie(token, req));
-      return ok(res, { ok: true, locked: true, unlocked: true, token });
-    } catch (err) {
-      return next(err);
-    }
-  });
-
-  app.post('/api/pin/change', async (req, res, next) => {
-    try {
-      const body = req.body || {};
-      await pin.change(body.currentPin, body.pin);
-      const token = pin.issueToken();
-      res.set('Set-Cookie', pinCookie(token, req));
-      return ok(res, { ok: true, locked: true, unlocked: true, token });
-    } catch (err) {
-      return next(err);
-    }
-  });
 
   const findTrip = (idOrCode) => {
     const s = store.snapshot();
@@ -138,6 +79,8 @@ function createApp(store, options = {}) {
 
   const ok = (res, body, status = 200) => res.status(status).json(body);
 
+  // ── 기본 정보·여행 목록·환율은 잠금 없이 열려 있다 (여행 목록은 보이고, 여는 순간 그 여행 PIN 을 묻는다) ──
+
   // ── 기본 정보 ─────────────────────────────────────────────
   app.get('/api/health', (req, res) => ok(res, { ok: true, trips: store.snapshot().trips.length }));
 
@@ -148,6 +91,127 @@ function createApp(store, options = {}) {
       maxParticipants: MAX_PARTICIPANTS,
     })
   );
+
+  // ── 여행별 입장 비밀번호 API ─────────────────────────────────
+  //   GET  /api/trips/:id/pin/status → { locked, unlocked }
+  //   POST /api/trips/:id/pin/verify → 4자리 확인 후 그 여행을 연 토큰(+HttpOnly 쿠키)
+  //   POST /api/trips/:id/pin/setup  → 비밀번호가 없던 여행에 처음 정하기
+  //   POST /api/trips/:id/pin/change → 현재 비밀번호 확인 후 바꾸기(pinVersion+1 → 그 여행 토큰만 무효)
+  app.get('/api/trips/:id/pin/status', (req, res, next) => {
+    try {
+      const trip = requireTrip(req, res);
+      ok(res, { ...auth.status(req, trip), hasPin: Boolean(trip.pinHash), trip: { id: trip.id, code: trip.code, name: trip.name, title: trip.name } });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/trips/:id/pin/verify', (req, res, next) => {
+    try {
+      const trip = requireTrip(req, res);
+      if (!trip.pinHash) return ok(res, { ok: true, locked: false, unlocked: true, token: null });
+      const key = clientKey(req, trip.id);
+      if (!auth.allowAttempt(key)) {
+        res.set('Retry-After', '60');
+        return res.status(429).json({ error: '시도가 너무 많아요. 1분 뒤에 다시 해 주세요.', code: 'PIN_TOO_MANY' });
+      }
+      if (!verifyPin(req.body && req.body.pin, trip.pinHash, trip.pinSalt)) {
+        auth.noteFailure(key);
+        return res.status(401).json({ error: '비밀번호가 맞지 않아요.', code: 'PIN_WRONG' });
+      }
+      auth.noteSuccess(key);
+      const token = auth.issueFor(req, trip);
+      res.set('Set-Cookie', pinCookie(token, req));
+      return ok(res, { ok: true, locked: true, unlocked: true, token, expiresInDays: Math.round(auth.tokenTtlMs / 86400000) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/trips/:id/pin/setup', async (req, res, next) => {
+    try {
+      const pinValue = req.body && req.body.pin;
+      if (!PIN_RE.test(String(pinValue == null ? '' : pinValue))) {
+        throw new PinError(400, '비밀번호는 4자리 숫자로 정해 주세요.', 'PIN_FORMAT');
+      }
+      const rec = makePinRecord(pinValue);
+      const trip = await store.write((state) => {
+        const t = state.trips.find((x) => x.id === req.params.id) || state.trips.find((x) => x.code === String(req.params.id).toUpperCase());
+        if (!t) throw new HttpError(404, '여행을 찾을 수 없습니다.');
+        if (t.pinHash) throw new PinError(409, '이미 이 여행에 비밀번호가 있어요.', 'PIN_ALREADY_SET');
+        t.pinHash = rec.pinHash;
+        t.pinSalt = rec.pinSalt;
+        t.pinVersion = 1;
+        t.pinLegacy = false;
+        stamp(t); // 다른 기기도 바뀐 잠금 상태를 받아 보게
+        return t;
+      });
+      const token = auth.issueFor(req, trip);
+      res.set('Set-Cookie', pinCookie(token, req));
+      return ok(res, { ok: true, locked: true, unlocked: true, token, expiresInDays: Math.round(auth.tokenTtlMs / 86400000) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/trips/:id/pin/change', async (req, res, next) => {
+    try {
+      const body = req.body || {};
+      const key = clientKey(req, req.params.id);
+      const tripNow = requireTrip(req, res);
+      if (!tripNow.pinHash) throw new PinError(400, '아직 비밀번호가 없어요. 먼저 설정해 주세요.', 'PIN_NOT_SET');
+      if (!auth.allowAttempt(key)) {
+        res.set('Retry-After', '60');
+        return res.status(429).json({ error: '시도가 너무 많아요. 1분 뒤에 다시 해 주세요.', code: 'PIN_TOO_MANY' });
+      }
+      if (!verifyPin(body.currentPin, tripNow.pinHash, tripNow.pinSalt)) {
+        auth.noteFailure(key);
+        throw new PinError(401, '현재 비밀번호가 맞지 않아요.', 'PIN_WRONG');
+      }
+      if (!PIN_RE.test(String(body.pin == null ? '' : body.pin))) {
+        throw new PinError(400, '새 비밀번호는 4자리 숫자로 정해 주세요.', 'PIN_FORMAT');
+      }
+      auth.noteSuccess(key);
+      const rec = makePinRecord(body.pin);
+      const trip = await store.write((state) => {
+        const t = state.trips.find((x) => x.id === tripNow.id);
+        if (!t) throw new HttpError(404, '여행을 찾을 수 없습니다.');
+        t.pinHash = rec.pinHash;
+        t.pinSalt = rec.pinSalt;
+        t.pinVersion = pinVersionOf(t) + 1; // 이 여행의 예전 토큰만 무효 (다른 여행은 그대로)
+        t.pinLegacy = false;
+        stamp(t);
+        return t;
+      });
+      const token = auth.issueFor(req, trip);
+      res.set('Set-Cookie', pinCookie(token, req));
+      return ok(res, { ok: true, locked: true, unlocked: true, token, expiresInDays: Math.round(auth.tokenTtlMs / 86400000) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ── 여행 데이터 잠금: 비밀번호가 있는 여행은 그 여행을 연 토큰이 있어야 한다 ──
+  //    (위의 pin API 는 여기보다 먼저 등록되어 잠금 없이 동작한다)
+  app.use('/api/trips/:id', (req, res, next) => {
+    let trip;
+    try {
+      trip = requireTrip(req, res);
+    } catch (err) {
+      return next(err);
+    }
+    if (trip.pinHash && !auth.isUnlocked(req, trip)) {
+      // 초대 링크로 들어온 사람에게도 "어느 여행인지"만은 알려 줘야 비밀번호 화면에 이름을 띄울 수 있다
+      return res.status(401).json({
+        error: '입장 비밀번호가 필요해요.',
+        code: 'PIN_REQUIRED',
+        tripId: trip.id,
+        trip: { id: trip.id, code: trip.code, name: trip.name, title: trip.name, startDate: trip.startDate, endDate: trip.endDate },
+      });
+    }
+    req.trip = trip;
+    return next();
+  });
 
   // ── 네이버 환율 ───────────────────────────────────────────
   app.get('/api/exchange-rate', async (req, res, next) => {
@@ -182,7 +246,12 @@ function createApp(store, options = {}) {
 
   // ── 여행 목록/생성 ────────────────────────────────────────
   app.get('/api/trips', (req, res) => {
-    const trips = store.snapshot().trips.map(summary).sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+    // 목록에는 "이 기기에서 열 수 있는 여행"만 보인다 — 잠긴 여행은 그 여행의 비밀번호를 넣거나
+    // 초대 받아 들어온 사람에게만 보인다(아직 비밀번호가 없는 여행은 누구나 보인다).
+    const trips = store.snapshot().trips
+      .filter((t) => !t.pinHash || auth.isUnlocked(req, t))
+      .map((t) => ({ ...summary(t), unlocked: true }))
+      .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
     ok(res, { trips });
   });
 
@@ -193,7 +262,13 @@ function createApp(store, options = {}) {
         state.trips.push(t);
         return t;
       });
-      ok(res, toClient(trip), 201);
+      // 만든 사람은 바로 그 여행을 연 상태로 들어간다 (비밀번호를 정했다면 다시 묻지 않음)
+      let token = null;
+      if (trip.pinHash) {
+        token = auth.issueFor(req, trip);
+        res.set('Set-Cookie', pinCookie(token, req));
+      }
+      ok(res, { ...toClient(trip), unlocked: true, token }, 201);
     } catch (err) {
       next(err);
     }
@@ -707,8 +782,17 @@ async function start() {
   } catch (err) {
     console.warn('[family-trip] 사진 정리를 건너뛰었어요:', err.message);
   }
-  const pin = new PinGate({ dataDir: DATA_DIR, envPin: process.env.APP_PIN });
-  if (pin.locked) console.log(`[family-trip] 잠금 켜짐 (${pin.envPin ? 'APP_PIN 환경변수' : path.join(DATA_DIR, 'pin.json')})`);
+  const pin = new TripPinAuth({ dataDir: DATA_DIR });
+  // 예전(v21 이하) 전역 비밀번호가 남아 있으면 가장 먼저 만든 여행의 비밀번호로 옮긴다.
+  // 이미 잠금을 푼 기기의 예전 토큰은 그 여행 하나만 계속 열 수 있다.
+  try {
+    const migrated = await migrateLegacyPin({ store, dataDir: DATA_DIR, envPin: process.env.APP_PIN });
+    if (migrated.migrated) console.log(`[family-trip] 예전 입장 비밀번호를 여행 ${migrated.code} 로 옮겼어요.`);
+  } catch (err) {
+    console.warn('[family-trip] 예전 비밀번호 옮기기를 건너뛰었어요:', err.message);
+  }
+  const lockedCount = store.snapshot().trips.filter((t) => t.pinHash).length;
+  console.log(`[family-trip] 여행 ${store.snapshot().trips.length}개 · 비밀번호 잠금 ${lockedCount}개`);
   const app = createApp(store, { pin });
   const server = app.listen(PORT, () => {
     console.log(`[family-trip] http://localhost:${PORT}  (data: ${DATA_DIR})`);

@@ -1204,3 +1204,30 @@ body.is-locked { overflow: hidden; }
   padding-left: calc(12px + 0.3em);
 }
 .st-pin-btn { justify-content: center; }
+
+/* ── 여행 목록 · 초대 코드 · 여행별 잠금 ─────────────────── */
+.lock-tag { font-size: 11px; opacity: 0.75; }
+.welcome-actions,
+.list-actions,
+.sheet-actions { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.welcome-actions { margin-top: 16px; }
+.join-code {
+  text-align: center;
+  letter-spacing: 0.22em;
+  font-size: 17px;
+  font-weight: 600;
+  text-transform: uppercase;
+  font-variant-numeric: tabular-nums;
+  padding-left: calc(12px + 0.22em);
+}
+.pin-visible { letter-spacing: 0.26em; }
+.lock-switch {
+  margin-top: 10px;
+  padding: 7px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--sky-d);
+  background: none;
+  border: 0;
+}
+.lock-switch[hidden] { display: none; }

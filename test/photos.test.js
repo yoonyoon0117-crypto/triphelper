@@ -15,7 +15,7 @@ const path = require('node:path');
 const { JsonStore } = require('../lib/store');
 const { createApp } = require('../server');
 const { seedTrip } = require('../lib/trips');
-const { PinGate } = require('../lib/pin');
+const { TripPinAuth } = require('../lib/pin');
 const { createPhotoStore, sniffMime, MAX_PHOTO_BYTES, MAX_PHOTOS_PER_ITEM } = require('../lib/photos');
 
 // 64×48 단색(하늘색) JPEG — 사람·장소와 무관한 테스트용 이미지
@@ -216,49 +216,61 @@ test('여행을 지우면 사진 폴더째 정리된다', async () => {
   assert.ok(!fs.existsSync(dir), '여행 사진 폴더가 통째로 삭제된다');
 });
 
-test('PIN 잠금 — 토큰 없이는 사진 업로드·조회·삭제 모두 401', async () => {
+test('PIN 잠금 — 그 여행의 토큰 없이는 사진 업로드·조회·삭제 모두 401', async () => {
   const lockedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'trip-photos-pin-'));
   const lockedData = path.join(lockedRoot, 'data');
   const lockedStore = new JsonStore(lockedData);
   await lockedStore.load();
-  await lockedStore.write((state) => { state.trips.push(seedTrip()); });
-  const gate = new PinGate({ dataDir: path.join(lockedRoot, 'pin'), envPin: TEST_PIN });
+  await lockedStore.write((state) => {
+    const a = seedTrip();
+    a.name = '사진 잠금 A';
+    const b = seedTrip();
+    b.name = '사진 잠금 B';
+    state.trips.push(a, b);
+  });
+  const auth = new TripPinAuth({ dataDir: lockedData });
   const app = createApp(lockedStore, {
-    pin: gate,
+    pin: auth,
     rateLookup: async () => ({ rate: 1500, quotedRate: 1500, baseUnit: 1, quotedAt: null }),
   });
   let lockedServer;
   await new Promise((resolve) => { lockedServer = app.listen(0, '127.0.0.1', resolve); });
   const b = `http://127.0.0.1:${lockedServer.address().port}`;
   try {
-    const anon = await fetch(`${b}/api/trips`);
-    assert.equal(anon.status, 401);
-    const token = (await (await fetch(`${b}/api/pin/verify`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pin: TEST_PIN }),
-    })).json()).token;
+    const a0 = lockedStore.snapshot().trips.find((t) => t.name === '사진 잠금 A');
+    const b0 = lockedStore.snapshot().trips.find((t) => t.name === '사진 잠금 B');
+    const aLock = await fetch(`${b}/api/trips/${a0.id}/pin/setup`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: TEST_PIN }),
+    });
+    assert.equal(aLock.status, 200);
+    const token = (await aLock.json()).token;
     assert.ok(token);
+    const bLock = await fetch(`${b}/api/trips/${b0.id}/pin/setup`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: '7043' }),
+    });
+    assert.equal(bLock.status, 200);
 
-    const auth = { 'X-Trip-Pin-Token': token, 'Content-Type': 'application/json' };
-    const trips = await (await fetch(`${b}/api/trips`, { headers: auth })).json();
-    const t0 = trips.trips[0];
-    const made = await (await fetch(`${b}/api/trips/${t0.id}/itinerary`, {
+    const anon = await fetch(`${b}/api/trips`);
+    assert.equal(anon.status, 200);
+    assert.deepEqual((await anon.json()).trips, [], '잠긴 여행은 목록에도 안 보인다');
+
+    const authHeaders = { 'X-Trip-Pin-Token': token, 'Content-Type': 'application/json' };
+    const made = await (await fetch(`${b}/api/trips/${a0.id}/itinerary`, {
       method: 'POST',
-      headers: auth,
+      headers: authHeaders,
       body: JSON.stringify({ day: 1, place: '잠금 테스트' }),
     })).json();
     const iid = made.createdId;
 
     // 토큰 없이 — 업로드·조회·삭제 모두 401
-    const noUp = await fetch(`${b}/api/trips/${t0.id}/itinerary/${iid}/photos`, {
+    const noUp = await fetch(`${b}/api/trips/${a0.id}/itinerary/${iid}/photos`, {
       method: 'POST',
       headers: { 'Content-Type': 'image/jpeg' },
       body: JPEG,
     });
     assert.equal(noUp.status, 401);
 
-    const okUp = await fetch(`${b}/api/trips/${t0.id}/itinerary/${iid}/photos`, {
+    const okUp = await fetch(`${b}/api/trips/${a0.id}/itinerary/${iid}/photos`, {
       method: 'POST',
       headers: { 'Content-Type': 'image/jpeg', 'X-Trip-Pin-Token': token },
       body: JPEG,
@@ -266,13 +278,29 @@ test('PIN 잠금 — 토큰 없이는 사진 업로드·조회·삭제 모두 40
     assert.equal(okUp.status, 201);
     const photo = (await okUp.json()).photo;
 
-    const photoUrl = `${b}/api/trips/${t0.id}/itinerary/${iid}/photos/${photo.id}`;
+    const photoUrl = `${b}/api/trips/${a0.id}/itinerary/${iid}/photos/${photo.id}`;
     assert.equal((await fetch(photoUrl)).status, 401, '토큰 없는 사진 조회 401');
     const withToken = await fetch(photoUrl, { headers: { 'X-Trip-Pin-Token': token } });
     assert.equal(withToken.status, 200);
     assert.deepEqual(Buffer.from(await withToken.arrayBuffer()), JPEG);
 
-    assert.equal((await fetch(photoUrl, { method: 'DELETE', headers: auth })).status, 200);
+    // A 의 토큰으로는 B 의 사진에 접근할 수 없다 (여행별로 따로 잠김)
+    const bItn = await (await fetch(`${b}/api/trips/${b0.id}/itinerary`, {
+      method: 'POST',
+      headers: { 'X-Trip-Pin-Token': (await (await fetch(`${b}/api/trips/${b0.id}/pin/verify`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: '7043' }),
+      })).json()).token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ day: 1, place: 'B 일정' }),
+    })).json();
+    const crossUp = await fetch(`${b}/api/trips/${b0.id}/itinerary/${bItn.createdId}/photos`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'image/jpeg', 'X-Trip-Pin-Token': token },
+      body: JPEG,
+    });
+    assert.equal(crossUp.status, 401, 'A 토큰으로 B 사진 업로드 401');
+    assert.equal((await fetch(`${b}/api/trips/${b0.id}`, { headers: { 'X-Trip-Pin-Token': token } })).status, 401);
+
+    assert.equal((await fetch(photoUrl, { method: 'DELETE', headers: authHeaders })).status, 200);
     assert.equal((await fetch(photoUrl, { headers: { 'X-Trip-Pin-Token': token } })).status, 404);
   } finally {
     lockedServer.close();
