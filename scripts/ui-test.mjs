@@ -1248,7 +1248,7 @@ async function run() {
     return null;
   });
   assert.ok(precachedFonts, '폰트 프리캐시 없음 (오프라인 로드 불가)');
-  assert.equal(precachedFonts.cache, 'trip-helper-v22', `캐시 버전: ${precachedFonts.cache}`);
+  assert.equal(precachedFonts.cache, 'trip-helper-v23', `캐시 버전: ${precachedFonts.cache}`);
   console.log(`   프리캐시: ${precachedFonts.cache} → ${precachedFonts.paths.join(', ')}`);
   const viewport = await page.getAttribute('meta[name="viewport"]', 'content');
   assert.match(viewport, /viewport-fit=cover/);
@@ -1733,6 +1733,142 @@ async function run() {
   await guest.waitForFunction(() => document.querySelector('#tripName').textContent.includes('비번 없는 여행 B'), null, { timeout: 12000 });
   assert.ok(!(await guest.getAttribute('#lockScreen', 'class')).includes('is-open'), 'B 는 그대로 열려 있다');
   await guestCtx.close();
+
+  // ── 11-3. 일정 순서 바꾸기(드래그) · 일정 사이에 추가(+) ──
+  step('11-3. 일정 카드를 잡아 순서 바꾸기 — 같은 날 안에서 · 다른 Day 로 · 다시 열어도 그대로');
+  const dragTrip = await api('/api/trips', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: '드래그 테스트 여행', startDate: '2026-12-26', endDate: '2026-12-28', template: 'twoFamilies', localCurrency: 'EUR', exchangeRate: 1500 }),
+  });
+  assert.equal(dragTrip.status, 201);
+  const dragAdd = (day, time, place) => api(`/api/trips/${dragTrip.data.id}/itinerary`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ day, time, place, region: '' }),
+  });
+  for (const [d, t, p] of [[1, '09:00', '드래그 A'], [1, '12:00', '드래그 B'], [2, '10:00', '드래그 C'], [2, '13:00', '드래그 D']]) await dragAdd(d, t, p);
+
+  const localCtx = await browser.newContext({
+    viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, locale: 'ko-KR', timezoneId: 'Asia/Seoul',
+  });
+  const dragPage = await localCtx.newPage();
+  dragPage.on('console', (m) => { if (m.type() === 'error') errors.push(`console: ${m.text()}`); });
+  dragPage.on('pageerror', (e) => errors.push(`pageerror: ${e.message}`));
+  await dragPage.goto(`${base}/t/${dragTrip.data.code}`, { waitUntil: 'networkidle' });
+  await dragPage.waitForSelector('.day-block[data-day="1"] .itn');
+  await dragPage.waitForTimeout(500);
+
+  const placesOf = (day) => dragPage.$$eval(`.day-block[data-day="${day}"] .itn-place`, (els) => els.map((e) => e.textContent.trim()));
+  const daysOf = () => dragPage.$$eval('.day-block .itn', (els) => els.map((e) => ({ place: e.querySelector('.itn-place').textContent.trim(), day: Number(e.closest('.day-block').dataset.day) })));
+  assert.deepEqual(await placesOf(1), ['드래그 A', '드래그 B']);
+  assert.deepEqual(await placesOf(2), ['드래그 C', '드래그 D']);
+
+  // 카드 사이마다 얇은 + 자리 (카드 수만큼) · 잡는 손잡이
+  assert.equal(await dragPage.$$eval('.day-block[data-day="1"] .itn-slot', (els) => els.length), 2, '카드 사이사이에 + 자리');
+  assert.equal(await dragPage.$$eval('.itn-grip', (els) => els.length), 4, '카드마다 순서 손잡이');
+  const slotBox = await dragPage.locator('.day-block[data-day="1"] .itn-slot').first().boundingBox();
+  assert.ok(slotBox.height >= 28 && slotBox.height <= 32, `+ 자리 터치 높이 ${slotBox.height}px (28~32)`);
+
+  // ⋮⋮ 손잡이 — 기다리지 않고 바로 들리고, 같은 날 안에서 옮긴다
+  const gripBox = await dragPage.locator('.day-block[data-day="1"] .itn').nth(0).locator('[data-grip]').boundingBox();
+  const cardB = await dragPage.locator('.day-block[data-day="1"] .itn').nth(1).boundingBox();
+  await dragPage.mouse.move(gripBox.x + gripBox.width / 2, gripBox.y + gripBox.height / 2);
+  await dragPage.mouse.down();
+  await dragPage.waitForTimeout(60);
+  assert.equal(await dragPage.$$eval('.itn-ghost', (els) => els.length), 1, '손잡이는 바로 들린다');
+  await dragPage.mouse.move(gripBox.x + gripBox.width / 2, cardB.y + cardB.height - 4, { steps: 14 });
+  await dragPage.waitForTimeout(120);
+  assert.equal(await dragPage.$eval('.itn-drop-line', (el) => el.hidden), false, '놓을 자리에 하늘색 선');
+  await shot(dragPage, '24-drag-same-day.png');
+  await dragPage.mouse.up();
+  await dragPage.waitForTimeout(800);
+  assert.deepEqual(await placesOf(1), ['드래그 B', '드래그 A'], 'A 를 B 뒤로 옮겼다');
+  let serverNow = (await api(`/api/trips/${dragTrip.data.id}`)).data;
+  assert.deepEqual(serverNow.itinerary.filter((i) => i.day === 1).map((i) => `${i.order}:${i.place}`), ['0:드래그 B', '1:드래그 A'], '서버에도 자리(order)가 남는다');
+
+  // 롱프레스 전에 손가락이 움직이면 드래그가 아니라 스크롤 — 들리지 않는다
+  const cardABox = await dragPage.locator('.day-block[data-day="1"] .itn').nth(1).boundingBox();
+  await dragPage.mouse.move(cardABox.x + 80, cardABox.y + 26);
+  await dragPage.mouse.down();
+  await dragPage.waitForTimeout(60);
+  await dragPage.mouse.move(cardABox.x + 80, cardABox.y - 70, { steps: 6 });
+  await dragPage.waitForTimeout(350);
+  assert.equal(await dragPage.$$eval('.itn-ghost', (els) => els.length), 0, '먼저 움직이면 드래그 없음 (스크롤)');
+  await dragPage.mouse.up();
+  await dragPage.waitForTimeout(200);
+  assert.deepEqual(await placesOf(1), ['드래그 B', '드래그 A'], '그대로');
+
+  // 롱프레스 — 카드를 250ms 가만히 누르고 있으면 들린다. 다른 Day 의 맨 앞으로
+  const cardA = await dragPage.locator('.day-block[data-day="1"] .itn').nth(1).boundingBox();
+  const cardC = await dragPage.locator('.day-block[data-day="2"] .itn').nth(0).boundingBox();
+  await dragPage.mouse.move(cardA.x + 110, cardA.y + 26);
+  await dragPage.mouse.down();
+  await dragPage.waitForTimeout(380);
+  assert.equal(await dragPage.$$eval('.itn-ghost', (els) => els.length), 1, '250ms 롱프레스로 들린다');
+  await dragPage.mouse.move(cardA.x + 110, cardC.y + 6, { steps: 16 });
+  await dragPage.waitForTimeout(150);
+  await shot(dragPage, '25-drag-cross-day.png');
+  await dragPage.mouse.up();
+  await dragPage.waitForTimeout(900);
+  assert.deepEqual(await placesOf(1), ['드래그 B'], 'Day 1 에는 B 만');
+  assert.deepEqual(await placesOf(2), ['드래그 A', '드래그 C', '드래그 D'], 'Day 2 맨 앞으로 옮겼다');
+  serverNow = (await api(`/api/trips/${dragTrip.data.id}`)).data;
+  assert.deepEqual(serverNow.itinerary.filter((i) => i.day === 2).map((i) => i.place), ['드래그 A', '드래그 C', '드래그 D']);
+  assert.equal(serverNow.itinerary.find((i) => i.place === '드래그 A').time, '09:00', '시간은 그대로');
+
+  // 다시 열어도 그 순서
+  await dragPage.reload({ waitUntil: 'networkidle' });
+  await dragPage.waitForSelector('.day-block[data-day="2"] .itn');
+  await dragPage.waitForTimeout(500);
+  assert.deepEqual(await placesOf(2), ['드래그 A', '드래그 C', '드래그 D'], '다시 열어도 유지');
+  assert.deepEqual(await daysOf(), [
+    { place: '드래그 B', day: 1 }, { place: '드래그 A', day: 2 }, { place: '드래그 C', day: 2 }, { place: '드래그 D', day: 2 },
+  ]);
+
+  // 화면 끝으로 끌면 조금씩 자동 스크롤
+  await dragPage.evaluate(() => window.scrollTo(0, 0));
+  await dragPage.waitForTimeout(200);
+  const lastCard = await dragPage.locator('.day-block[data-day="2"] .itn').nth(1).boundingBox();
+  await dragPage.mouse.move(lastCard.x + 120, lastCard.y + 24);
+  await dragPage.mouse.down();
+  await dragPage.waitForTimeout(380);
+  await dragPage.mouse.move(lastCard.x + 120, 838, { steps: 10 });
+  const scrollBefore = await dragPage.evaluate(() => window.scrollY);
+  await dragPage.waitForTimeout(500);
+  const scrollAfter = await dragPage.evaluate(() => window.scrollY);
+  assert.ok(scrollAfter > scrollBefore, `화면 끝에서 자동 스크롤 (${scrollBefore} → ${scrollAfter})`);
+  await dragPage.mouse.up();
+  await dragPage.waitForTimeout(800);
+
+  // 일정 사이 + 를 한 번 누르면 그 자리에 추가
+  step('11-4. 일정 사이 + 를 누르면 그 자리에 추가 — 저장하면 두 카드 사이에 들어간다');
+  await dragPage.goto(`${base}/t/${dragTrip.data.code}`, { waitUntil: 'networkidle' });
+  await dragPage.waitForSelector('.day-block[data-day="2"] .itn');
+  await dragPage.waitForTimeout(400);
+  const before2 = await placesOf(2);
+  const slotIndex = before2.length - 1;
+  await dragPage.locator(`.day-block[data-day="2"] .itn-slot[data-index="${slotIndex}"]`).click();
+  await dragPage.waitForSelector('#itPlace');
+  assert.equal(await dragPage.inputValue('#itDay'), '2', 'Day 2 가 미리 골라져 있다');
+  assert.match(await dragPage.textContent('#itPos'), new RegExp(`Day 2 · ${slotIndex}번째 일정 뒤에 추가`));
+  await shot(dragPage, '26-add-between-sheet.png');
+  await dragPage.fill('#itTime', '23:30');
+  await dragPage.fill('#itPlace', '사이에 넣은 일정');
+  await dragPage.click('[data-act="save-itinerary"]');
+  await dragPage.waitForTimeout(800);
+  const expected2 = [...before2];
+  expected2.splice(slotIndex, 0, '사이에 넣은 일정');
+  assert.deepEqual(await placesOf(2), expected2, '두 카드 사이에 들어간다 (시간 23:30 이어도)');
+  await shot(dragPage, '27-plan-after-between.png');
+  await dragPage.reload({ waitUntil: 'networkidle' });
+  await dragPage.waitForSelector('.day-block[data-day="2"] .itn');
+  await dragPage.waitForTimeout(500);
+  assert.deepEqual(await placesOf(2), expected2, '다시 열어도 그 자리');
+
+  const finalServer = (await api(`/api/trips/${dragTrip.data.id}`)).data;
+  assert.ok(finalServer.itinerary.every((i) => Number.isFinite(Number(i.order))), '서버 일정마다 자리(order)');
+  await localCtx.close();
 
   // ── 12. 콘솔 오류 ────────────────────────────
   step('12. 콘솔 오류 확인');

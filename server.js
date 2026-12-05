@@ -21,6 +21,10 @@ const {
   defaultParticipants,
   lockMissingExpenseRates,
   releaseExpenseRates,
+  sortDayItems,
+  normalizeDayOrders,
+  nextOrderInDay,
+  dayIsOrdered,
   toClient,
   summary,
   seedTrip,
@@ -575,8 +579,19 @@ function createApp(store, options = {}) {
         if (body.replaceExisting === true) {
           for (const old of t.itinerary || []) removed.push(...itemPhotos(old));
           t.itinerary = items;
+          // 지우고 새로 채운 날은 시간 순서대로 order 0,1,2…
+          for (const day of new Set(items.map((i) => i.day))) normalizeDayOrders(t, day);
         } else {
+          // 이미 순서를 바꿔 둔 날이면 그 뒤에 붙이고, 예전 날은 지금처럼 시간 순서로 놓는다
+          for (const day of new Set(items.map((i) => i.day))) {
+            const before = (t.itinerary || []).filter((x) => Number(x.day) === Number(day));
+            if (dayIsOrdered(before)) {
+              let next = nextOrderInDay(t, day);
+              for (const it of items) if (Number(it.day) === Number(day)) it.order = next++;
+            }
+          }
           t.itinerary = [...(t.itinerary || []), ...items];
+          for (const day of new Set(items.map((i) => i.day))) normalizeDayOrders(t, day);
         }
         stamp(t);
         return { trip: t, removed };
@@ -594,10 +609,23 @@ function createApp(store, options = {}) {
       const result = await store.write((state) => {
         const t = state.trips.find((x) => x.id === req.params.id) || state.trips.find((x) => x.code === String(req.params.id).toUpperCase());
         if (!t) throw new HttpError(404, '여행을 찾을 수 없습니다.');
-        const data = itineraryInput(req.body, null);
+        const body = req.body || {};
+        const data = itineraryInput(body, null);
         const ts = new Date().toISOString();
         const item = { id: newId('itn'), ...data, photos: [], createdAt: ts, updatedAt: ts };
         t.itinerary.push(item);
+        // 일정 사이의 자리를 눌러 추가(insertAt) — 입력한 시간과 상관없이 그 자리에 넣고 order 를 다시 매긴다
+        const insertAt = body.insertAt == null || body.insertAt === '' ? NaN : Number(body.insertAt);
+        if (Number.isFinite(insertAt)) {
+          const rest = sortDayItems(t.itinerary.filter((x) => Number(x.day) === Number(data.day) && x.id !== item.id));
+          const at = Math.max(0, Math.min(rest.length, Math.round(insertAt)));
+          rest.splice(at, 0, item);
+          rest.forEach((x, i) => { x.order = i; });
+        } else if (dayIsOrdered(t.itinerary.filter((x) => Number(x.day) === Number(data.day) && x.id !== item.id))) {
+          // 이미 손가락으로 순서를 정해 둔 날 — 시간순으로 되돌리지 않고 그 날 맨 뒤에 붙인다
+          item.order = nextOrderInDay(t, data.day);
+          normalizeDayOrders(t, data.day);
+        }
         stamp(t);
         return { trip: t, item };
       });
@@ -615,7 +643,71 @@ function createApp(store, options = {}) {
         if (!t) throw new HttpError(404, '여행을 찾을 수 없습니다.');
         const item = t.itinerary.find((x) => x.id === req.params.iid);
         if (!item) throw new HttpError(404, '일정을 찾을 수 없습니다.');
+        const oldDay = Number(item.day);
         Object.assign(item, itineraryInput(req.body, item), { updatedAt: new Date().toISOString() });
+        const newDay = Number(item.day);
+        if (newDay !== oldDay) {
+          // 다른 날로 옮긴 일정은 그 날 보이던 순서를 그대로 order 로 굳히고 맨 뒤에 붙인다
+          const target = sortDayItems(t.itinerary.filter((x) => Number(x.day) === newDay && x.id !== item.id));
+          target.forEach((x, i) => { x.order = i; });
+          item.order = target.length;
+          if (dayIsOrdered(t.itinerary.filter((x) => Number(x.day) === oldDay))) normalizeDayOrders(t, oldDay);
+        } else if (dayIsOrdered(t.itinerary.filter((x) => Number(x.day) === newDay))) {
+          normalizeDayOrders(t, newDay);
+        }
+        stamp(t);
+        return t;
+      });
+      ok(res, toClient(trip));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // 일정 순서 바꾸기 — 손가락으로 붙잡아 옮기거나 다른 날로 끌어다 놓을 때.
+  //   items: [{ id, day, order }]  (옮긴 뒤의 순서를 그대로 보낸다. 시간(time)은 건드리지 않는다)
+  app.put('/api/trips/:id/itinerary/reorder', async (req, res, next) => {
+    try {
+      const raw = req.body && req.body.items;
+      if (!Array.isArray(raw) || !raw.length) throw new HttpError(400, '옮길 일정 목록이 필요해요.');
+      if (raw.length > 400) throw new HttpError(400, '한 번에 400개까지 옮길 수 있어요.');
+      const trip = await store.write((state) => {
+        const t = state.trips.find((x) => x.id === req.params.id) || state.trips.find((x) => x.code === String(req.params.id).toUpperCase());
+        if (!t) throw new HttpError(404, '여행을 찾을 수 없습니다.');
+        const ts = new Date().toISOString();
+        const touchedDays = new Set();
+        for (const row of raw) {
+          const id = String((row && row.id) || '').trim();
+          const item = (t.itinerary || []).find((x) => x.id === id);
+          if (!item) throw new HttpError(404, '일정을 찾을 수 없습니다.');
+          const dayRaw = Number(row.day != null ? row.day : item.day);
+          if (!Number.isFinite(dayRaw) || Math.round(dayRaw) < 1 || Math.round(dayRaw) > 60) {
+            throw new HttpError(400, '일차는 1~60 사이로 넣어 주세요.');
+          }
+          const orderRaw = Number(row.order);
+          if (!Number.isFinite(orderRaw)) throw new HttpError(400, '옮길 자리가 올바르지 않아요.');
+          touchedDays.add(Number(item.day));
+          item.day = Math.round(dayRaw);
+          item.order = orderRaw;
+          item.updatedAt = ts;
+          touchedDays.add(item.day);
+        }
+        // 보낸 순서를 0,1,2… 로 정리한다. 같은 order 가 겹쳐도 요청에 먼저 적힌 일정이 앞에 온다.
+        const rank = new Map(raw.map((row, i) => [String((row && row.id) || '').trim(), i]));
+        for (const day of touchedDays) {
+          const list = (t.itinerary || []).filter((x) => Number(x.day) === day);
+          list.sort((a, b) => {
+            const ao = Number(a.order);
+            const bo = Number(b.order);
+            const byOrder = (Number.isFinite(ao) ? ao : Infinity) - (Number.isFinite(bo) ? bo : Infinity);
+            if (byOrder) return byOrder;
+            const ra = rank.has(a.id) ? rank.get(a.id) : Infinity;
+            const rb = rank.has(b.id) ? rank.get(b.id) : Infinity;
+            if (ra !== rb) return ra - rb;
+            return String(a.time || '99:99').localeCompare(String(b.time || '99:99'));
+          });
+          list.forEach((it, i) => { it.order = i; });
+        }
         stamp(t);
         return t;
       });
@@ -633,6 +725,9 @@ function createApp(store, options = {}) {
         const idx = t.itinerary.findIndex((x) => x.id === req.params.iid);
         if (idx < 0) throw new HttpError(404, '일정을 찾을 수 없습니다.');
         const [item] = t.itinerary.splice(idx, 1);
+        if (dayIsOrdered(t.itinerary.filter((x) => Number(x.day) === Number(item.day)))) {
+          normalizeDayOrders(t, item.day);
+        }
         stamp(t);
         return { trip: t, photos: itemPhotos(item) };
       });

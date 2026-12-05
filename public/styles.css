@@ -484,8 +484,8 @@ a { color: var(--sky-d); }
 .krw { font-variant-numeric: tabular-nums; }
 
 /* ── 일정 ─────────────────────────────────── */
-.day-block { display: flex; flex-direction: column; gap: 9px; }
-.day-banner { display: flex; align-items: center; gap: 8px; margin: 4px 2px 0; }
+.day-block { display: flex; flex-direction: column; gap: 2px; }
+.day-banner { display: flex; align-items: center; gap: 8px; margin: 4px 2px 8px; }
 .day-badge {
   background: var(--sky-soft);
   color: var(--sky-d);
@@ -525,8 +525,19 @@ a { color: var(--sky-d); }
   padding: 14px 10px; background: #fbfdfe; border-radius: 13px; border: 1px solid var(--line-soft);
 }
 
-.itn { padding: 13px 14px; display: flex; flex-direction: column; gap: 8px; }
+.itn { padding: 13px 14px; display: flex; flex-direction: column; gap: 8px; position: relative; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+.itn-memo { -webkit-user-select: text; user-select: text; }
 .itn-top { display: flex; align-items: flex-start; gap: 9px; }
+/* 순서 손잡이 — 잡으면 기다리지 않고 바로 들린다 (카드는 250ms 롱프레스로도 들린다) */
+.itn-grip {
+  flex: none; width: 24px; height: 26px; margin: -2px -4px -2px 0;
+  display: grid; place-items: center;
+  border: 0; background: none; padding: 0;
+  border-radius: 8px; color: #b6c9d6;
+  touch-action: none; cursor: grab;
+}
+.itn-grip svg { width: 10px; height: 16px; fill: currentColor; }
+.itn-grip:active { background: var(--sky-soft); color: var(--sky-d); }
 .itn-time {
   flex: none; min-width: 50px;
   font-size: 11.5px; font-weight: 600; color: var(--sky-d);
@@ -602,6 +613,61 @@ a { color: var(--sky-d); }
 }
 .itn-thumb.is-more::before { content: none; }
 .itn-thumb:active { transform: scale(0.97); }
+
+/* ── 일정 사이에 추가 (+) · 손가락으로 순서 바꾸기 ─────────── */
+/* 카드 사이의 얇은 점선과 작은 + — 한 번 터치하면 그 자리에 추가된다 (높이 30px 터치 영역) */
+.itn-slot {
+  display: flex; align-items: center; gap: 8px;
+  width: 100%; height: 30px; margin: 0; padding: 0 10px;
+  border: 0; background: none; border-radius: 11px;
+  color: #9cc4e0;
+  -webkit-tap-highlight-color: transparent;
+  transition: background 0.15s ease;
+}
+.itn-slot-line { flex: 1; border-top: 1px dashed #e0ebf4; transition: border-color 0.15s ease; }
+.itn-slot-plus {
+  flex: none; width: 22px; height: 22px; border-radius: 999px;
+  display: grid; place-items: center;
+  font-size: 12px; font-weight: 600; line-height: 1;
+  color: #79afd5; background: #f7fcff;
+  border: 1px solid #e2f0fa;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.itn-slot:active { background: var(--sky-soft); }
+.itn-slot:active .itn-slot-plus { background: #fff; border-color: #9dcdec; color: var(--sky-d); }
+.itn-slot:active .itn-slot-line { border-color: #bcdff5; }
+
+body.is-reordering { cursor: grabbing; -webkit-user-select: none; user-select: none; }
+body.is-reordering .itn-slot, body.is-reordering .itn-grip { pointer-events: none; }
+/* 들고 있는 카드의 원래 자리 — 살짝 비워 둔다 */
+.itn.is-drag-src { opacity: 0.38; }
+.itn.is-drag-src .itn-photo-thumbs, .itn.is-drag-src .itn-actions { visibility: hidden; }
+
+/* 손가락에 들린 카드 — 살짝 떠 보이게 */
+.itn-ghost {
+  position: fixed; z-index: 90; pointer-events: none;
+  background: var(--paper); border: 1px solid #bfe0f6;
+  border-radius: var(--r-lg);
+  box-shadow: 0 20px 40px rgba(21, 74, 110, 0.22), 0 5px 12px rgba(21, 74, 110, 0.12);
+  overflow: hidden; will-change: transform;
+  transition: transform 0.06s linear;
+}
+
+/* 놓을 자리 — 하늘색 선 + 끝점 */
+.itn-drop-line {
+  position: fixed; z-index: 95; height: 0;
+  border-top: 3px solid #3f9edd;
+  border-radius: 999px;
+  box-shadow: 0 2px 8px rgba(63, 158, 221, 0.35);
+  pointer-events: none;
+}
+.itn-drop-line::before, .itn-drop-line::after {
+  content: ''; position: absolute; top: -5px;
+  width: 8px; height: 8px; border-radius: 50%; background: #3f9edd;
+}
+.itn-drop-line::before { left: -4px; }
+.itn-drop-line::after { right: -4px; }
+.itn-pos-note { color: var(--sky-d); background: var(--sky-soft); border-radius: 11px; padding: 8px 10px; font-size: 12px; }
 
 .photo-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; }
 .photo-tile {

@@ -46,10 +46,12 @@ test.after(() => {
   if (server) server.close();
 });
 
-async function call(pathname, { method = 'GET', body } = {}) {
+async function call(pathname, { method = 'GET', body, headers } = {}) {
+  const merged = { ...(headers || {}) };
+  if (body) merged['Content-Type'] = 'application/json';
   const res = await fetch(base + pathname, {
     method,
-    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    headers: Object.keys(merged).length ? merged : undefined,
     body: body ? JSON.stringify(body) : undefined,
   });
   const text = await res.text();
@@ -673,4 +675,167 @@ test('예전처럼 정산만 하고 환율을 고정하지 못한 지출도 환�
   const repriced = await call(`/api/trips/${fresh.id}`, { method: 'PATCH', body: { exchangeRate: 1620 } });
   assert.equal(repriced.data.expenses[0].lockedRate, undefined, '미정산 지출은 고정하지 않는다');
   assert.equal(repriced.data.settlement.totalKrw, 162000, '미정산 지출은 새 환율로');
+});
+
+// ── 일정 순서 바꾸기(order) · 사이에 추가(insertAt) ──────────────────
+async function itineraryTrip(name, dates = ['2029-01-01', '2029-01-05']) {
+  const trip = await newTrip({ name, startDate: dates[0], endDate: dates[1], template: 'twoFamilies' });
+  const add = async (day, time, place) => {
+    const res = await call(`/api/trips/${trip.id}/itinerary`, { method: 'POST', body: { day, time, place } });
+    assert.equal(res.status, 201);
+    return res.data;
+  };
+  await add(1, '09:00', 'A');
+  await add(1, '10:00', 'B');
+  await add(1, '11:00', 'C');
+  await add(2, '09:00', 'D');
+  const full = (await call(`/api/trips/${trip.id}`)).data;
+  return { trip, full };
+}
+
+test('일정 순서(order): 하루 안에서 바꾸고 다른 날로 옮겨도 다시 열어도 그대로', async () => {
+  const { trip } = await itineraryTrip('순서 테스트');
+  let full = (await call(`/api/trips/${trip.id}`)).data;
+  assert.deepEqual(full.itinerary.map((i) => i.place), ['A', 'B', 'C', 'D'], '처음에는 시간 순서');
+  assert.ok(full.itinerary.every((i) => i.order === undefined), '손대기 전에는 order 없이 시간 순서 (예전과 똑같이)');
+
+  // 같은 날 — C 를 맨 앞으로
+  let day1 = full.itinerary.filter((i) => i.day === 1);
+  let res = await call(`/api/trips/${trip.id}/itinerary/reorder`, {
+    method: 'PUT',
+    body: { items: ['C', 'A', 'B'].map((place, order) => ({ id: day1.find((i) => i.place === place).id, day: 1, order })) },
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.data.itinerary.map((i) => i.place), ['C', 'A', 'B', 'D']);
+  assert.deepEqual(res.data.itinerary.filter((i) => i.day === 1).map((i) => i.order), [0, 1, 2]);
+
+  // 다른 날로 — B 를 Day 2 맨 앞으로 (두 날의 순서를 함께 보낸다)
+  const b = res.data.itinerary.find((i) => i.place === 'B');
+  const d = res.data.itinerary.find((i) => i.place === 'D');
+  const a = res.data.itinerary.find((i) => i.place === 'A');
+  const c = res.data.itinerary.find((i) => i.place === 'C');
+  res = await call(`/api/trips/${trip.id}/itinerary/reorder`, {
+    method: 'PUT',
+    body: { items: [
+      { id: c.id, day: 1, order: 0 },
+      { id: a.id, day: 1, order: 1 },
+      { id: b.id, day: 2, order: 0 },
+      { id: d.id, day: 2, order: 1 },
+    ] },
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.data.itinerary.map((i) => `${i.day}:${i.place}`), ['1:C', '1:A', '2:B', '2:D']);
+  assert.equal(res.data.itinerary.find((i) => i.id === b.id).day, 2);
+  assert.equal(res.data.itinerary.find((i) => i.id === b.id).time, '10:00', '시간은 그대로 둔다');
+  const before = { version: trip.version };
+
+  // 파일에 저장되고, 다시 열어도 같은 순서
+  const raw = JSON.parse(fs.readFileSync(path.join(dir, 'data', 'trips.json'), 'utf8'));
+  const stored = raw.trips.find((t) => t.id === trip.id);
+  assert.deepEqual(stored.itinerary.slice().sort((x, y) => y.day - x.day || x.order - y.order).map((i) => `${i.day}:${i.place}`), ['2:B', '2:D', '1:C', '1:A']);
+  const reloaded = (await call(`/api/trips/${trip.id}`)).data;
+  assert.deepEqual(reloaded.itinerary.map((i) => `${i.day}:${i.place}`), ['1:C', '1:A', '2:B', '2:D']);
+  assert.ok(reloaded.version > before.version, '순서를 바꾸면 version 이 올라 다른 기기도 받아 본다');
+
+  // 같은 자리로 다시 보내면 그대로 (멱등)
+  res = await call(`/api/trips/${trip.id}/itinerary/reorder`, {
+    method: 'PUT',
+    body: { items: reloaded.itinerary.map((it, order) => ({ id: it.id, day: it.day, order })) },
+  });
+  assert.deepEqual(res.data.itinerary.map((i) => `${i.day}:${i.place}`), ['1:C', '1:A', '2:B', '2:D']);
+
+  // 한 항목만 보내도 같은 order 가 겹치면 요청 순서를 지킨다
+  res = await call(`/api/trips/${trip.id}/itinerary/reorder`, {
+    method: 'PUT',
+    body: { items: [{ id: d.id, day: 2, order: 0 }] },
+  });
+  assert.deepEqual(res.data.itinerary.filter((i) => i.day === 2).map((i) => i.place), ['D', 'B'], 'D 를 0번으로 보내 맨 앞');
+});
+
+test('일정 순서: 잘못된 요청은 400/404, 잠긴 여행은 비밀번호 없이 401', async () => {
+  const { trip, full } = await itineraryTrip('순서 검증');
+  const id = full.itinerary[0].id;
+  assert.equal((await call(`/api/trips/${trip.id}/itinerary/reorder`, { method: 'PUT', body: {} })).status, 400);
+  assert.equal((await call(`/api/trips/${trip.id}/itinerary/reorder`, { method: 'PUT', body: { items: [] } })).status, 400);
+  assert.equal((await call(`/api/trips/${trip.id}/itinerary/reorder`, { method: 'PUT', body: { items: [{ id: 'itn_nope', day: 1, order: 0 }] } })).status, 404);
+  assert.equal((await call(`/api/trips/${trip.id}/itinerary/reorder`, { method: 'PUT', body: { items: [{ id, day: 0, order: 0 }] } })).status, 400);
+  assert.equal((await call(`/api/trips/${trip.id}/itinerary/reorder`, { method: 'PUT', body: { items: [{ id, day: 1, order: 'x' }] } })).status, 400);
+
+  const locked = await newTrip({ name: '잠긴 순서', startDate: '2029-02-01', endDate: '2029-02-02', template: 'twoFamilies', pin: '4821' });
+  const added = await call(`/api/trips/${locked.id}/itinerary`, { method: 'POST', body: { day: 1, place: '공항' }, headers: { 'X-Trip-Pin-Token': locked.token } });
+  assert.equal(added.status, 201);
+  const item = added.data.itinerary[0];
+  const denied = await call(`/api/trips/${locked.id}/itinerary/reorder`, { method: 'PUT', body: { items: [{ id: item.id, day: 1, order: 0 }] } });
+  assert.equal(denied.status, 401, '비밀번호 없이는 순서를 바꿀 수 없다');
+  assert.equal(denied.data.code, 'PIN_REQUIRED');
+  const permitted = await call(`/api/trips/${locked.id}/itinerary/reorder`, {
+    method: 'PUT',
+    body: { items: [{ id: item.id, day: 1, order: 0 }] },
+    headers: { 'X-Trip-Pin-Token': locked.token },
+  });
+  assert.equal(permitted.status, 200);
+});
+
+test('일정 사이에 추가(insertAt): 그 자리에 들어가고 입력한 시간은 그대로', async () => {
+  const { trip, full } = await itineraryTrip('사이 추가');
+  const day1 = full.itinerary.filter((i) => i.day === 1);
+
+  // B(10:00) 와 C(11:00) 사이에 08:00 일정을 넣어도 자리는 그 사이
+  const between = await call(`/api/trips/${trip.id}/itinerary`, {
+    method: 'POST',
+    body: { day: 1, time: '08:00', place: '사이', insertAt: 2 },
+  });
+  assert.equal(between.status, 201);
+  assert.deepEqual(between.data.itinerary.filter((i) => i.day === 1).map((i) => i.place), ['A', 'B', '사이', 'C']);
+  assert.deepEqual(between.data.itinerary.filter((i) => i.day === 1).map((i) => i.order), [0, 1, 2, 3]);
+  const made = between.data.itinerary.find((i) => i.id === between.data.createdId);
+  assert.equal(made.time, '08:00', '입력한 시간을 덮어쓰지 않는다');
+
+  // 맨 앞(0)에도 들어간다
+  const first = await call(`/api/trips/${trip.id}/itinerary`, { method: 'POST', body: { day: 1, place: '맨앞', insertAt: 0 } });
+  assert.deepEqual(first.data.itinerary.filter((i) => i.day === 1).map((i) => i.place), ['맨앞', 'A', 'B', '사이', 'C']);
+
+  // 범위를 넘는 값은 끝으로
+  const last = await call(`/api/trips/${trip.id}/itinerary`, { method: 'POST', body: { day: 1, place: '끝', insertAt: 99 } });
+  assert.deepEqual(last.data.itinerary.filter((i) => i.day === 1).map((i) => i.place), ['맨앞', 'A', 'B', '사이', 'C', '끝']);
+
+  // insertAt 없이 추가하면 — 순서를 아직 손대지 않은 날은 지금처럼 시간 순서
+  await call(`/api/trips/${trip.id}/itinerary`, { method: 'POST', body: { day: 3, time: '09:00', place: '3-아침' } });
+  await call(`/api/trips/${trip.id}/itinerary`, { method: 'POST', body: { day: 3, time: '12:00', place: '3-점심' } });
+  const plain = await call(`/api/trips/${trip.id}/itinerary`, { method: 'POST', body: { day: 3, time: '10:30', place: '3-시간순' } });
+  assert.deepEqual(plain.data.itinerary.filter((i) => i.day === 3).map((i) => i.place), ['3-아침', '3-시간순', '3-점심'], '새 일정은 시간 자리에 들어간다');
+
+  // 이미 손가락으로 순서를 정해 둔 날(insertAt)은 새 일정을 시간순으로 끼워 넣지 않고 맨 뒤에 붙인다 — 정해 둔 순서를 지킨다
+  const appended = await call(`/api/trips/${trip.id}/itinerary`, { method: 'POST', body: { day: 1, time: '10:30', place: '뒤에' } });
+  assert.equal(appended.data.itinerary.filter((i) => i.day === 1).map((i) => i.place).pop(), '뒤에');
+
+  // 다른 날로 수정하면 그 날 맨 뒤로
+  const moved = await call(`/api/trips/${trip.id}/itinerary/${day1[0].id}`, { method: 'PATCH', body: { day: 2 } });
+  assert.equal(moved.data.itinerary.filter((i) => i.day === 2).map((i) => i.place).pop(), 'A');
+  assert.deepEqual(moved.data.itinerary.filter((i) => i.day === 1).map((i) => i.order), [0, 1, 2, 3, 4, 5], '남은 날의 순서는 촘촘하게');
+
+  // 지운 뒤에도 그 날 순서는 촘촘하게
+  const gone = await call(`/api/trips/${trip.id}/itinerary/${moved.data.itinerary.find((i) => i.place === '사이').id}`, { method: 'DELETE' });
+  assert.deepEqual(gone.data.itinerary.filter((i) => i.day === 1).map((x) => x.order), [0, 1, 2, 3, 4]);
+});
+
+test('order 칸이 없던 예전 일정은 지금 보이던 시간 순서 그대로', async () => {
+  const legacyDir = path.join(dir, 'legacy-order');
+  fs.mkdirSync(legacyDir, { recursive: true });
+  const item = (id, time, place) => ({ id, day: 1, time, place, region: '', memo: '', mapUrl: '', createdAt: '2026-01-01T00:00:00.000Z' });
+  fs.writeFileSync(path.join(legacyDir, 'trips.json'), JSON.stringify({
+    trips: [{
+      id: 'trp_orderless', code: 'ORDR01', name: '예전 일정', subtitle: '', startDate: '2026-01-01', endDate: '2026-01-02',
+      baseCurrency: 'KRW', localCurrency: 'EUR', exchangeRate: 1500,
+      participants: [{ id: 'lo_a', name: 'A', type: 'person', adults: 1, kids: 0 }, { id: 'lo_b', name: 'B', type: 'person', adults: 1, kids: 0 }],
+      expenses: [], settlements: [],
+      itinerary: [item('li_3', '18:00', '저녁'), item('li_1', '09:00', '아침'), item('li_2', '', '시간 미정'), item('li_4', '12:00', '점심')],
+      version: 1, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
+    }],
+  }));
+  const legacyStore = new JsonStore(legacyDir);
+  await legacyStore.load();
+  const t = legacyStore.snapshot().trips[0];
+  assert.ok(t.itinerary.every((x) => !('order' in x)), 'order 칸은 생기지 않는다');
+  assert.deepEqual(toClient(t).itinerary.map((x) => x.place), ['아침', '점심', '저녁', '시간 미정'], '시간 순서 그대로 (시간 미정은 맨 뒤)');
 });

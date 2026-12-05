@@ -102,6 +102,33 @@
     return Math.max(1, Math.min(60, diff));
   };
   const dayDate = (trip, day) => addDays(trip.startDate, Math.max(0, day - 1));
+
+  // 일정 순서 — 서버(lib/trips.js)와 같은 규칙으로 그린다: order 가 있으면 그 자리, 없으면(예전 데이터) 시간 순서
+  const sortDayClient = (list) => {
+    const rows = (list || []).map((item, index) => ({ item, index }));
+    const allOrdered = rows.length > 0 && rows.every(({ item }) => Number.isFinite(Number(item.order)));
+    rows.sort((a, b) => {
+      if (allOrdered) {
+        const byOrder = Number(a.item.order) - Number(b.item.order);
+        if (byOrder) return byOrder;
+      }
+      const byTime = String(a.item.time || '99:99').localeCompare(String(b.item.time || '99:99'));
+      if (byTime) return byTime;
+      return a.index - b.index;
+    });
+    return rows.map(({ item }) => item);
+  };
+  const sortItineraryClient = (items) => {
+    const byDay = new Map();
+    for (const it of items || []) {
+      const day = Number(it.day) || 1;
+      if (!byDay.has(day)) byDay.set(day, []);
+      byDay.get(day).push(it);
+    }
+    const out = [];
+    for (const day of [...byDay.keys()].sort((a, b) => a - b)) out.push(...sortDayClient(byDay.get(day)));
+    return out;
+  };
   // 여행 기간 중이면 오늘이 몇 일차인지(todayDay) 알려 준다. 시작 전·기간 외에는 null.
   const tripTodayDay = (trip) => {
     if (!trip || !trip.startDate || !trip.endDate) return null;
@@ -1531,7 +1558,7 @@
 
   function renderPlan() {
     const t = state.trip;
-    const items = t.itinerary;
+    const items = sortItineraryClient(t.itinerary);
     const addBtn = `<button class="btn-cta" id="btnAdd" data-act="add-plan">＋ 일정 추가하기</button>`;
     if (!items.length) {
       return addBtn + `
@@ -1552,21 +1579,31 @@
     const past = todayDay ? ordered.filter(([day]) => day < todayDay) : [];
     const upcoming = todayDay ? ordered.filter(([day]) => day >= todayDay) : ordered;
     const showPast = Boolean(todayDay && past.length && state.showPastDays);
+    const slotHtml = (day, index) => `
+        <button class="itn-slot" type="button" data-act="add-between" data-day="${day}" data-index="${index}"
+          aria-label="Day ${day} · ${index}번째 일정 뒤에 일정 추가">
+          <span class="itn-slot-line" aria-hidden="true"></span>
+          <span class="itn-slot-plus" aria-hidden="true">＋</span>
+          <span class="itn-slot-line" aria-hidden="true"></span>
+        </button>`;
     const blockHtml = ([day, list]) => `
-      <div class="day-block fade-in${day === todayDay ? ' is-today' : ''}">
+      <div class="day-block fade-in${day === todayDay ? ' is-today' : ''}" data-day="${day}">
         <div class="day-banner">
           <span class="day-badge">Day ${day}</span>
           ${day === todayDay ? '<span class="day-today">오늘</span>' : ''}
           <span class="day-date">${mdw(dayDate(t, day))}</span>
         </div>
-        ${list.map((it) => `
-          <section class="card itn">
+        ${list.map((it, i) => `
+          <section class="card itn" data-id="${it.id}" data-day="${day}">
             <div class="itn-top">
               <span class="itn-time">${it.time ? esc(it.time) : '시간 미정'}</span>
               <div class="itn-main">
                 <div class="itn-place">${esc(it.place)}</div>
                 ${it.region ? `<span class="itn-region">${esc(it.region)}</span>` : ''}
               </div>
+              <button class="itn-grip" type="button" data-grip aria-label="손가락으로 붙잡아 이 일정의 순서 바꾸기">
+                <svg viewBox="0 0 10 16" aria-hidden="true"><circle cx="3" cy="3" r="1.35"/><circle cx="7" cy="3" r="1.35"/><circle cx="3" cy="8" r="1.35"/><circle cx="7" cy="8" r="1.35"/><circle cx="3" cy="13" r="1.35"/><circle cx="7" cy="13" r="1.35"/></svg>
+              </button>
               <button class="icon-btn" data-act="edit-itinerary" data-id="${it.id}" aria-label="일정 수정">
                 <svg viewBox="0 0 24 24"><path d="M4 20h4l10-10-4-4L4 16v4Z"/><path d="m14 6 4 4"/></svg>
               </button>
@@ -1587,7 +1624,8 @@
               <a class="mini-btn" href="${esc(mapHref(it))}" target="_blank" rel="noopener noreferrer">구글지도로 열기 ↗</a>
               <button class="mini-btn ghost" data-act="itn-to-expense" data-id="${it.id}">＋ 이 일정 지출 기록</button>
             </div>
-          </section>`).join('')}
+          </section>
+          ${slotHtml(day, i + 1)}`).join('')}
       </div>`;
     const title = `<div class="section-title"><h3>일정</h3><span class="hint">${items.length}개 · ${byDay.size}일</span></div>`;
     if (!past.length) return title + addBtn + ordered.map(blockHtml).join('');
@@ -1602,6 +1640,269 @@
     if (showPast) return title + addBtn + toggle + ordered.map(blockHtml).join('');
     const quiet = upcoming.length ? '' : '<div class="plan-note">오늘 이후 일정이 아직 없어요. 아래에서 지난 일정을 볼 수 있어요.</div>';
     return title + addBtn + quiet + upcoming.map(blockHtml).join('') + toggle;
+  }
+
+  // ── 일정 손가락으로 옮기기 (드래그) ──────────────────────
+  //  · 일정 카드를 250ms 가만히 누르고 있으면 손가락에 들린다.
+  //    그 전에 8px 넘게 움직이면 그냥 스크롤(취소) — 페이지 세로 스크롤을 막지 않는다.
+  //  · 카드 오른쪽 ⋮⋮ 손잡이를 잡으면 기다리지 않고 바로 들린다.
+  //  · 같은 Day 안에서, 다른 Day 로도 옮길 수 있다. 놓으면 화면·폰 저장을 먼저 바꾸고 서버에 저장한다.
+  let drag = null;
+  let dragLine = null;
+
+  const dragBlocked = () => !state.trip || state.tab !== 'plan' || state.sheetOpen || lock.open || viewer.open;
+
+  function ensureDragLine() {
+    if (!dragLine || !dragLine.isConnected) {
+      dragLine = document.createElement('div');
+      dragLine.className = 'itn-drop-line';
+      dragLine.hidden = true;
+      document.body.appendChild(dragLine);
+    }
+    return dragLine;
+  }
+
+  function onDragPointerDown(e) {
+    if (drag || dragBlocked()) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const target = e.target;
+    if (!target || !target.closest) return;
+    const card = target.closest('#view .itn');
+    if (!card || !card.dataset.id) return;
+    const grip = target.closest('[data-grip]');
+    // 카드 안의 버튼·링크·사진은 누르는 대로 동작해야 한다 (수정·지도·크게 보기)
+    if (!grip && target.closest('button, a, input, textarea, select, img, .itn-photos')) return;
+    const rect = card.getBoundingClientRect();
+    drag = {
+      card,
+      id: card.dataset.id,
+      startX: e.clientX,
+      startY: e.clientY,
+      x: e.clientX,
+      y: e.clientY,
+      grabOffset: e.clientY - rect.top,
+      active: false,
+      moved: false,
+      gap: null,
+      timer: null,
+      raf: 0,
+      ghost: null,
+    };
+    if (grip) {
+      e.preventDefault();
+      startDrag();
+    } else {
+      drag.timer = setTimeout(() => { if (drag && !drag.active) startDrag(); }, 250);
+    }
+    document.addEventListener('pointermove', onDragPointerMove, { passive: false });
+    document.addEventListener('pointerup', onDragPointerUp);
+    document.addEventListener('pointercancel', onDragPointerUp);
+  }
+
+  function onDragPointerMove(e) {
+    if (!drag) return;
+    drag.x = e.clientX;
+    drag.y = e.clientY;
+    if (!drag.active) {
+      // 기다리는 동안 손가락이 움직이면 그냥 스크롤 — 드래그 시작을 취소한다
+      if (Math.hypot(drag.x - drag.startX, drag.y - drag.startY) > 8) stopDrag(false);
+      return;
+    }
+    if (e.cancelable) e.preventDefault();
+    drag.moved = true;
+    positionGhost();
+    updateDropGap();
+  }
+
+  function onDragPointerUp(e) {
+    if (!drag) return;
+    if (drag.active) {
+      drag.x = e.clientX;
+      drag.y = e.clientY;
+      updateDropGap();
+    }
+    stopDrag(true);
+  }
+
+  // iOS 사파리 — 들고 있는 동안에는 화면이 스크롤되지 않게 (그 전에는 손대지 않는다)
+  function onDragTouchMove(e) {
+    if (drag && drag.active && e.cancelable) e.preventDefault();
+  }
+
+  function startDrag() {
+    if (!drag) return;
+    const { card } = drag;
+    if (!card.isConnected) { stopDrag(false); return; }
+    clearTimeout(drag.timer);
+    const rect = card.getBoundingClientRect();
+    drag.active = true;
+    card.classList.add('is-drag-src');
+    document.body.classList.add('is-reordering');
+    const ghost = card.cloneNode(true);
+    ghost.classList.add('itn-ghost');
+    ghost.classList.remove('is-drag-src');
+    ghost.removeAttribute('data-id');
+    ghost.querySelectorAll('[id]').forEach((el) => el.removeAttribute('id'));
+    ghost.style.width = `${rect.width}px`;
+    ghost.style.height = `${rect.height}px`;
+    ghost.style.left = `${rect.left}px`;
+    ghost.style.top = `${rect.top}px`;
+    document.body.appendChild(ghost);
+    drag.ghost = ghost;
+    hydratePhotoThumbs(ghost);
+    if (navigator.vibrate) { try { navigator.vibrate(8); } catch { /* ignore */ } }
+    ensureDragLine();
+    positionGhost();
+    updateDropGap();
+    drag.raf = requestAnimationFrame(autoScrollTick);
+  }
+
+  function positionGhost() {
+    if (!drag || !drag.ghost) return;
+    const dx = drag.x - drag.startX;
+    const dy = drag.y - drag.startY;
+    drag.ghost.style.transform = `translate3d(${dx}px, ${dy}px, 0) rotate(-1.2deg) scale(1.015)`;
+  }
+
+  // 화면 위·아래 끝에 가까우면 조금씩 스크롤해 다른 Day 로도 옮길 수 있게
+  function autoScrollTick() {
+    if (!drag || !drag.active) return;
+    const vh = window.innerHeight;
+    const topEdge = 96;
+    const bottomEdge = vh - 150;
+    let dy = 0;
+    if (drag.y < topEdge) dy = -Math.min(10, Math.ceil((topEdge - drag.y) / 5) + 1);
+    else if (drag.y > bottomEdge) dy = Math.min(10, Math.ceil((drag.y - bottomEdge) / 5) + 1);
+    if (dy) {
+      window.scrollBy(0, dy);
+      updateDropGap();
+    }
+    drag.raf = requestAnimationFrame(autoScrollTick);
+  }
+
+  // 지금 손가락 아래의 자리 — 어느 Day 의 몇 번째 사이인지
+  function computeDropGap(y) {
+    const blocks = $$('#view .day-block');
+    if (!blocks.length) return null;
+    let block = null;
+    for (const b of blocks) {
+      const r = b.getBoundingClientRect();
+      if (y >= r.top && y <= r.bottom) { block = b; break; }
+    }
+    if (!block) {
+      let best = Infinity;
+      for (const b of blocks) {
+        const r = b.getBoundingClientRect();
+        const d = y < r.top ? r.top - y : (y > r.bottom ? y - r.bottom : 0);
+        if (d < best) { best = d; block = b; }
+      }
+    }
+    if (!block) return null;
+    const day = Number(block.dataset.day);
+    const cards = [...block.querySelectorAll('.itn')].filter((c) => c.dataset.id !== drag.id);
+    let index = cards.length;
+    for (let i = 0; i < cards.length; i++) {
+      const r = cards[i].getBoundingClientRect();
+      if (y < r.top + r.height / 2) { index = i; break; }
+    }
+    let lineY;
+    if (!cards.length) {
+      const banner = block.querySelector('.day-banner');
+      lineY = (banner ? banner.getBoundingClientRect().bottom : block.getBoundingClientRect().top) + 6;
+    } else if (index < cards.length) {
+      lineY = cards[index].getBoundingClientRect().top - 5;
+    } else {
+      lineY = cards[cards.length - 1].getBoundingClientRect().bottom + 5;
+    }
+    return { day, index, lineY, left: 12, width: window.innerWidth - 24 };
+  }
+
+  function updateDropGap() {
+    if (!drag || !drag.ghost) return;
+    const gap = computeDropGap(drag.y);
+    drag.gap = gap;
+    const line = ensureDragLine();
+    if (!gap) { line.hidden = true; return; }
+    line.hidden = false;
+    line.style.left = `${gap.left}px`;
+    line.style.width = `${gap.width}px`;
+    line.style.top = `${gap.lineY}px`;
+  }
+
+  function stopDrag(commit) {
+    const d = drag;
+    if (!d) return;
+    drag = null;
+    clearTimeout(d.timer);
+    if (d.raf) cancelAnimationFrame(d.raf);
+    document.removeEventListener('pointermove', onDragPointerMove);
+    document.removeEventListener('pointerup', onDragPointerUp);
+    document.removeEventListener('pointercancel', onDragPointerUp);
+    document.body.classList.remove('is-reordering');
+    if (d.card) d.card.classList.remove('is-drag-src');
+    if (d.ghost) d.ghost.remove();
+    if (dragLine) dragLine.hidden = true;
+    if (d.active && d.moved && commit && d.gap) dropItinerary(d);
+  }
+
+  // 옮긴 뒤의 순서를 폰 안에서 먼저 만든다 (그 날마다 order 0,1,2…)
+  function reorderLocally(trip, itemId, day, index) {
+    const items = (trip.itinerary || []).map((it) => ({ ...it }));
+    const moved = items.find((it) => it.id === itemId);
+    if (!moved) return null;
+    const byDay = new Map();
+    for (const it of items) {
+      const d = Number(it.day) || 1;
+      if (!byDay.has(d)) byDay.set(d, []);
+      byDay.get(d).push(it);
+    }
+    for (const [d, list] of byDay) byDay.set(d, sortDayClient(list));
+    const fromDay = Number(moved.day) || 1;
+    const target = (byDay.get(day) || []).filter((it) => it.id !== itemId);
+    if (fromDay !== Number(day)) byDay.set(fromDay, (byDay.get(fromDay) || []).filter((it) => it.id !== itemId));
+    const at = Math.max(0, Math.min(target.length, Number(index) || 0));
+    moved.day = Number(day);
+    target.splice(at, 0, moved);
+    byDay.set(Number(day), target);
+    const flat = [];
+    for (const d of [...byDay.keys()].sort((a, b) => a - b)) {
+      (byDay.get(d) || []).forEach((it, i) => { it.order = i; flat.push(it); });
+    }
+    return flat;
+  }
+
+  async function dropItinerary(d) {
+    const t = state.trip;
+    if (!t) return;
+    const next = reorderLocally(t, d.id, d.gap.day, d.gap.index);
+    if (!next) return;
+    const same = next.length === t.itinerary.length && next.every((it, i) => {
+      const old = t.itinerary[i];
+      return old && old.id === it.id && Number(old.day) === Number(it.day) && Number(old.order) === Number(it.order);
+    });
+    if (same) return;
+    applyTrip({ ...t, itinerary: next });
+    try {
+      const saved = await api(`/trips/${t.id}/itinerary/reorder`, {
+        method: 'PUT',
+        body: { items: next.map((it) => ({ id: it.id, day: Number(it.day), order: it.order })) },
+      });
+      applyTrip(saved);
+    } catch (err) {
+      toast(err.message, true);
+      if (!err.offline) {
+        try { applyTrip(await api(`/trips/${t.id}`)); } catch { /* 그대로 둔다 */ }
+      }
+    }
+  }
+
+  function bindItineraryDrag() {
+    document.addEventListener('pointerdown', onDragPointerDown);
+    document.addEventListener('touchmove', onDragTouchMove, { passive: false });
+    // iOS 롱프레스 메뉴(복사·공유)가 드래그를 가로채지 않게
+    document.addEventListener('contextmenu', (e) => {
+      if (drag && drag.active) e.preventDefault();
+    });
   }
 
   // 여행 목록 — 이 기기에서 열 수 있는 여행만 서버가 준다(아직 비밀번호가 없는 여행 포함).
@@ -2739,7 +3040,10 @@
         region: preset.region || '',
         memo: preset.memo || '',
         mapUrl: preset.mapUrl || '',
+        insertAt: Number.isFinite(Number(preset.insertAt)) ? Number(preset.insertAt) : null,
       };
+    // 일정 사이 + 를 눌러 열었을 때 — 어느 자리에 들어가는지 한 줄로 알려 준다
+    const posLabel = (day, at) => `Day ${day} · ${at === 0 ? '맨 앞' : `${at}번째 일정 뒤`}에 추가해요`;
 
     openSheet(existing ? '일정 수정' : '일정 추가', `
       <div class="input-row">
@@ -2750,6 +3054,7 @@
         <div class="field" style="flex:1"><label>시간 (선택)</label>
           <input class="input" id="itTime" type="time" value="${esc(draft.time || '')}" /></div>
       </div>
+      ${(!existing && draft.insertAt != null) ? `<div class="note itn-pos-note" id="itPos">${esc(posLabel(draft.day, draft.insertAt))}</div>` : ''}
       <div class="field"><label>장소</label>
         <input class="input" id="itPlace" value="${esc(draft.place)}" maxlength="80" placeholder="예: 프라도 미술관, 숙소 이름" /></div>
       <div class="field"><label>지역 / 태그 (선택)</label>
@@ -2781,6 +3086,13 @@
     };
     hint();
     ['#itPlace', '#itRegion', '#itMap'].forEach((sel) => $(sel).addEventListener('input', hint));
+    const daySelect = $('#itDay');
+    if (daySelect) daySelect.addEventListener('change', () => {
+      const note = $('#itPos');
+      if (!note) return;
+      const day = Number(daySelect.value);
+      note.textContent = day === Number(draft.day) ? posLabel(draft.day, draft.insertAt) : '고른 날의 순서에 맞게 들어가요';
+    });
 
     // ── 사진 고르기 ───────────────────────────────────────
     //  · 이미 올려 둔 사진은 kept, 새로 고른 사진은 added 에 담고, 저장을 누를 때 서버에 반영한다.
@@ -2874,6 +3186,8 @@
         memo: $('#itMemo').value.trim(),
         mapUrl: $('#itMap').value.trim(),
       };
+      // 사이에 추가 — 같은 날을 골랐을 때만 그 자리를 보낸다 (날을 바꿨으면 그 날 끝에)
+      if (!existing && draft.insertAt != null && Number(body.day) === Number(draft.day)) body.insertAt = draft.insertAt;
       const label = saveBtn.textContent;
       const withPhotos = photoDraft.added.length > 0 || photoDraft.removed.length > 0;
       saveBtn.disabled = true;
@@ -3002,6 +3316,7 @@
     // 데이터 아끼기 중에는 스스로 서버에 묻지 않는다 — 직접 새로고침·저장(force/별도 api 호출)만 통신
     if (state.dataSaver && !force) return;
     if (!state.trip || state.syncing || document.hidden || state.sheetOpen || lock.open) return;
+    if (drag) return; // 순서를 옮기는 중에는 화면을 갈아엎지 않는다
     state.syncing = true;
     if (syncKind !== 'off') setSync('syncing');
     try {
@@ -3158,6 +3473,8 @@
           if (state.tab !== 'rate') { state.tab = 'rate'; window.scrollTo({ top: 0 }); renderView(); }
           break;
         case 'add-plan': if (!state.trip) openNewTripSheet(); else openItinerarySheet({ preset: { day: tripTodayDay(state.trip) || 1 } }); break;
+        // 일정 사이의 + 를 한 번 누르면, 그 두 일정 사이 자리에 맞춰 추가 화면을 연다
+        case 'add-between': openItinerarySheet({ preset: { day: Number(act.dataset.day) || 1, insertAt: Number(act.dataset.index) } }); break;
         case 'toggle-past':
           state.showPastDays = !state.showPastDays;
           renderView();
@@ -3200,6 +3517,7 @@
     $('#btnTripSwitch').addEventListener('click', openTripSheet);
     $('#btnRefresh').addEventListener('click', refreshNow);
     bindPhotoSwipe();
+    bindItineraryDrag();
 
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && state.sheetOpen) closeSheet(); });
     document.addEventListener('keydown', (e) => {
