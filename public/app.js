@@ -1878,14 +1878,17 @@
     if (!next) return;
     const same = next.length === t.itinerary.length && next.every((it, i) => {
       const old = t.itinerary[i];
-      return old && old.id === it.id && Number(old.day) === Number(it.day) && Number(old.order) === Number(it.order);
+      return old && old.id === it.id && Number(old.day) === Number(it.day);
     });
     if (same) return;
+    const fromDay = Number((t.itinerary.find((it) => it.id === d.id) || {}).day) || 1;
+    const days = new Set([fromDay, Number(d.gap.day)]);
     applyTrip({ ...t, itinerary: next });
     try {
       const saved = await api(`/trips/${t.id}/itinerary/reorder`, {
         method: 'PUT',
-        body: { items: next.map((it) => ({ id: it.id, day: Number(it.day), order: it.order })) },
+        // 옮긴 두 날만 보낸다 — 손대지 않은 날은 지금처럼 시간 순서로 둔다
+        body: { items: next.filter((it) => days.has(Number(it.day))).map((it) => ({ id: it.id, day: Number(it.day), order: it.order })) },
       });
       applyTrip(saved);
     } catch (err) {
